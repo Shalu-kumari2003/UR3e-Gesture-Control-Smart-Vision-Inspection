@@ -1,1 +1,2365 @@
+"""
+UR3e Gesture Control (MediaPipe) + Smart Vision Inspection + Teachable Machine + TCP Alignment
+==============================================================================================
+Hardened version: auto-reconnect (dashboard / RTDE / cameras), workspace limits, calibration
+validation, stale-frame protection, non-blocking Teachable Machine inference, and a GUI loop
+that can no longer die from a single exception.
+
+Install:
+    pip install mediapipe opencv-python numpy pillow ur-rtde tensorflow
+    (optional, for Teachable Machine .h5 models on Keras 3:  pip install tf-keras)
+
+Run:
+    python T9_Cobot_Control_v2.py --ip 192.168.1.11 --camera 0 --obj-camera 1
+Dry run (no robot):
+    python T9_Cobot_Control_v2.py --sim --camera 0 --obj-camera 1
+"""
+import os
+import warnings
+
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"   # hide TF INFO/WARNING logs
+os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"  # silence oneDNN notice
+os.environ["GLOG_minloglevel"] = "3"       # hide MediaPipe/LiteRT C++ logs
+warnings.filterwarnings("ignore", category=UserWarning, module="keras")
+
+import argparse
+import json
+import math
+import queue
+import socket
+import sys
+import threading
+import time
+import tkinter as tk
+import traceback
+import urllib.request
+from tkinter import ttk
+
+import cv2
+import numpy as np
+from PIL import Image, ImageTk
+import mediapipe as mp
+from mediapipe.tasks import python as mp_python
+from mediapipe.tasks.python import vision
+
+np.set_printoptions(suppress=True)
+
+# ================================================================= CONFIG
+ROBOT_IP = "192.168.1.11"
+HOME_FILE = "ur_home_position.json"
+CALIB_FILE = "ur_cam_calib.json"
+LOG_FILE = "ur_gesture_log.txt"
+CAPTURE_DIR = "captures"
+TM_MODEL_FILE = "keras_Model.h5"
+TM_LABELS_FILE = "labels.txt"
+
+ACK_TIMEOUT = 10.0
+HOME_SPEED, HOME_ACCEL = 0.3, 0.6     # rad/s, rad/s^2
+ALIGN_SPEED, ALIGN_ACCEL = 0.15, 0.3  # m/s, m/s^2
+JOG_SAFE_MAX_SPEED = 0.10             # m/s (safe cap for hold-to-move)
+JOG_ACCEL = 0.25                      # m/s^2
+JOG_MAX_SECONDS = 30.0                # failsafe: a jog can never run longer than this
+GESTURE_MIN_SCORE = 0.6
+FRAME_MAX_AGE = 1.5                   # s: refuse vision-based motion if the camera feed is older
+MOVE_TIMEOUT = 90.0                   # s: hard timeout for any single robot move
+POS_TOLERANCE = 0.005                 # m: allowed final TCP error after moveL
+JOINT_TOLERANCE = math.radians(1.0)   # rad: allowed final joint error after moveJ
+
+# Workspace limits (robot base frame, metres). Tune with --max-reach / --z-min / --z-max.
+MAX_REACH, MIN_REACH = 0.45, 0.10
+Z_MIN, Z_MAX = -0.15, 0.55
+
+GEST_W, GEST_H = 420, 236
+OBJ_W, OBJ_H = 420, 260
+
+GESTURES = {
+    "Open_Palm":   dict(cmd="STOP",   hold=0.3, bypass=True,  rule="Always accepted; aborts motion"),
+    "Closed_Fist": dict(cmd="PAUSE",  hold=0.5, bypass=True,  rule="Always accepted; aborts motion"),
+    "Thumb_Down":  dict(cmd="CANCEL", hold=0.6, bypass=True,  rule="Cancels pending HOME/START"),
+    "Pointing_Up": dict(cmd="RESUME", hold=1.0, bypass=False, rule="Resumes a PAUSED program"),
+    "Thumb_Up":    dict(cmd="START",  hold=1.2, bypass=False, rule="Restart from HOME + Keyboard ACK"),
+    "Victory":     dict(cmd="HOME",   hold=1.5, bypass=False, rule="Move to HOME + Keyboard ACK"),
+    "ILoveYou":    dict(cmd="ALIGN",  hold=1.2, bypass=False, rule="Align TCP to selected/next object"),
+}
+BYPASS_CMDS = {g["cmd"] for g in GESTURES.values() if g["bypass"]}
+STEPS = ["1 Gesture", "2 Keyboard ACK", "3 Stop", "4 Move HOME", "5 Done/Play"]
+
+GESTURE_MODEL = (
+    "gesture_recognizer.task",
+    "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/"
+    "gesture_recognizer/float16/1/gesture_recognizer.task",
+)
+HAND_CONNECTIONS = [
+    (0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12), (9, 13), (13, 14), (14, 15),
+    (15, 16), (13, 17), (17, 18), (18, 19), (19, 20), (0, 17),
+]
+PROGRAM_COLORS = {"PLAYING": "#27ae60", "PAUSED": "#f39c12", "STOPPED": "#7f8c8d"}
+CAMERA_PROPS = {
+    "zoom": cv2.CAP_PROP_ZOOM,
+    "focus": cv2.CAP_PROP_FOCUS,
+    "brightness": cv2.CAP_PROP_BRIGHTNESS,
+    "contrast": cv2.CAP_PROP_CONTRAST,
+}
+
+
+# ================================================================= HOVER TOOLTIP
+class ToolTip:
+    def __init__(self, widget, text, delay=400):
+        self.widget, self.text, self.delay = widget, text, delay
+        self.tip = self.after_id = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _schedule(self, _e=None):
+        self._cancel()
+        self.after_id = self.widget.after(self.delay, self._show)
+
+    def _cancel(self):
+        if self.after_id:
+            self.widget.after_cancel(self.after_id)
+            self.after_id = None
+
+    def _show(self):
+        if self.tip or not self.text:
+            return
+        x = self.widget.winfo_rootx() + 16
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        self.tip = tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry(f"+{x}+{y}")
+        tk.Label(
+            tw, text=self.text, justify="left", background="#ffffe0",
+            foreground="#222222", relief="solid", borderwidth=1,
+            font=("Segoe UI", 9), wraplength=280, padx=6, pady=4,
+        ).pack()
+
+    def _hide(self, _e=None):
+        self._cancel()
+        if self.tip:
+            self.tip.destroy()
+            self.tip = None
+
+
+# ================================================================= SCROLLABLE CONTAINER
+def make_scrollable(parent):
+    """Vertically scrollable ttk.Frame inside parent. Mouse wheel works over any child widget."""
+    canvas = tk.Canvas(parent, highlightthickness=0)
+    vsb = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+    canvas.configure(yscrollcommand=vsb.set)
+    vsb.pack(side="right", fill="y")
+    canvas.pack(side="left", fill="both", expand=True)
+
+    inner = ttk.Frame(canvas, padding=4)
+    win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+    inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+    canvas.bind("<Configure>", lambda e: canvas.itemconfig(win_id, width=e.width))
+
+    def _owns(widget):
+        while widget is not None:
+            if widget is parent:
+                return True
+            widget = getattr(widget, "master", None)
+        return False
+
+    def _on_wheel(event):
+        try:
+            w = parent.winfo_containing(event.x_root, event.y_root)
+        except (KeyError, tk.TclError):
+            return
+        if w is None or not _owns(w):
+            return
+        if isinstance(w, (tk.Text, tk.Listbox, ttk.Treeview)):
+            return
+        if inner.winfo_reqheight() <= canvas.winfo_height():
+            return
+        if event.num == 4:
+            canvas.yview_scroll(-1, "units")
+        elif event.num == 5:
+            canvas.yview_scroll(1, "units")
+        else:
+            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+    # bound once per scrollable area (add="+"), ownership decided by the widget under the pointer
+    for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+        canvas.bind_all(seq, _on_wheel, add="+")
+    return inner
+
+
+# ================================================================= CAMERA HELPER
+def open_camera_backend(index):
+    backends = [cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY] if os.name == "nt" else [cv2.CAP_ANY]
+    for backend in backends:
+        cap = cv2.VideoCapture(index, backend)
+        if cap.isOpened():
+            try:
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # always work on the freshest frame
+            except Exception:
+                pass
+            ret, frame = cap.read()
+            if ret and frame is not None:
+                return cap, backend
+        cap.release()
+    return None, None
+
+
+# ================================================================= ROBOT BACKENDS
+class Dashboard:
+    """Dashboard server client that reconnects automatically after any socket error."""
+
+    def __init__(self, ip, port=29999, timeout=3.0):
+        self.ip, self.port, self.timeout = ip, port, timeout
+        self.lock = threading.Lock()
+        self.sock = None
+        self._connect()
+
+    def _connect(self):
+        self.close()
+        self.sock = socket.create_connection((self.ip, self.port), timeout=self.timeout)
+        self.sock.settimeout(self.timeout)
+        self._readline()  # welcome banner
+
+    def _readline(self):
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = self.sock.recv(1024)
+            if not chunk:
+                raise ConnectionError("dashboard connection closed")
+            buf += chunk
+        return buf.decode(errors="replace").strip()
+
+    def cmd(self, text):
+        with self.lock:
+            try:
+                if self.sock is None:
+                    self._connect()
+                self.sock.sendall((text + "\n").encode())
+                return self._readline()
+            except OSError:
+                self.close()  # next call reconnects; also resyncs request/reply pairing
+                raise
+
+    def close(self):
+        s, self.sock = self.sock, None
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def _ok(reply):
+    return not reply.lower().startswith(("failed", "error", "could not", "cannot"))
+
+
+class RealBackend:
+    name = "UR3e"
+
+    def __init__(self, ip, home_speed, home_accel):
+        try:
+            from rtde_receive import RTDEReceiveInterface
+        except ImportError:
+            sys.exit("ur_rtde not installed:  pip install ur-rtde")
+        self.ip, self.home_speed, self.home_accel = ip, home_speed, home_accel
+        print(f"Connecting to {ip} (dashboard + RTDE receive) ...")
+        self.dash = Dashboard(ip)
+        self.rr = RTDEReceiveInterface(ip)
+
+    def _ensure_rtde(self):
+        try:
+            if not self.rr.isConnected():
+                self.rr.reconnect()
+        except Exception:
+            pass
+
+    def poll(self):
+        self._ensure_rtde()
+        ps = self.dash.cmd("programState").split()
+        mode = self.dash.cmd("robotmode").split(":")[-1].strip()
+        safety = self.dash.cmd("safetystatus").split(":")[-1].strip()
+        faulted = (
+            self.rr.isProtectiveStopped()
+            or self.rr.isEmergencyStopped()
+            or safety.upper() not in ("NORMAL", "REDUCED")
+        )
+        return {
+            "program_state": ps[0].upper() if ps else "UNKNOWN",
+            "program_name": " ".join(ps[1:]) or "-",
+            "mode": mode.upper(),
+            "safety": safety.upper(),
+            "faulted": faulted,
+            "pose": list(self.rr.getActualTCPPose()),
+            "q": list(self.rr.getActualQ()),
+        }
+
+    def program_state(self):
+        parts = self.dash.cmd("programState").split()
+        return parts[0].upper() if parts else "UNKNOWN"
+
+    def play(self):
+        r = self.dash.cmd("play")
+        return _ok(r), r
+
+    def pause(self):
+        r = self.dash.cmd("pause")
+        return _ok(r), r
+
+    def stop(self):
+        r = self.dash.cmd("stop")
+        return _ok(r), r
+
+    def tcp_pose(self):
+        self._ensure_rtde()
+        return list(self.rr.getActualTCPPose())
+
+    def joints(self):
+        self._ensure_rtde()
+        return list(self.rr.getActualQ())
+
+    @staticmethod
+    def _release(c):
+        if c is not None:
+            try:
+                c.stopScript()
+            except Exception:
+                pass
+            try:
+                c.disconnect()
+            except Exception:
+                pass
+
+    def _wait_async(self, c, abort, stop_fn, timeout):
+        """Wait for an async move. Returns False if aborted; raises on timeout / robot fault."""
+        time.sleep(0.3)
+        t0 = time.time()
+        while c.getAsyncOperationProgress() >= 0:
+            if abort.is_set():
+                stop_fn()
+                return False
+            if time.time() - t0 > timeout:
+                stop_fn()
+                raise RuntimeError(f"move timed out after {timeout:.0f} s")
+            time.sleep(0.05)
+        return True
+
+    def move_home(self, q, pose, abort, log):
+        from rtde_control import RTDEControlInterface
+        c = None
+        try:
+            log("Uploading RTDE control script ...")
+            c = RTDEControlInterface(self.ip)
+            if c.moveJ(q, self.home_speed, self.home_accel, True) is False:
+                raise RuntimeError("controller rejected moveJ")
+            if not self._wait_async(c, abort, lambda: c.stopJ(2.0), MOVE_TIMEOUT):
+                return False
+            err = max(abs(a - b) for a, b in zip(self.joints(), q))
+            log(f"Final joint error {math.degrees(err):.2f} deg")
+            if err > JOINT_TOLERANCE:
+                raise RuntimeError("HOME not reached (protective stop or blocked?)")
+            return True
+        finally:
+            self._release(c)
+
+    def move_tcp(self, target_pose, speed, accel, abort, log):
+        from rtde_control import RTDEControlInterface
+        c = None
+        try:
+            c = RTDEControlInterface(self.ip)
+            if c.moveL(target_pose, speed, accel, True) is False:
+                raise RuntimeError("controller rejected moveL (target unreachable?)")
+            if not self._wait_async(c, abort, lambda: c.stopL(1.5), MOVE_TIMEOUT):
+                return False
+            now = self.tcp_pose()
+            err = math.dist(now[:3], target_pose[:3])
+            if err > POS_TOLERANCE:
+                raise RuntimeError(f"target not reached (error {err * 1000:.1f} mm; protective stop?)")
+            return True
+        finally:
+            self._release(c)
+
+    def jog_hold(self, vel6, accel, release_event, abort, guard=None, log=None):
+        from rtde_control import RTDEControlInterface
+        c = None
+        try:
+            c = RTDEControlInterface(self.ip)
+            t0 = time.time()
+            while not release_event.is_set() and not abort.is_set():
+                if time.time() - t0 > JOG_MAX_SECONDS:
+                    if log: log(f"Jog failsafe: {JOG_MAX_SECONDS:.0f} s limit reached.")
+                    break
+                if guard is not None:
+                    why = guard()
+                    if why:
+                        if log: log(f"Jog stopped: {why}")
+                        break
+                c.speedL(vel6, accel, 0.05)  # 50 ms watchdog: robot stops itself if we stall
+                time.sleep(0.02)
+            c.speedStop(1.5)
+        finally:
+            self._release(c)
+
+    def close(self):
+        self.dash.close()
+        try:
+            self.rr.disconnect()
+        except Exception:
+            pass
+
+
+class SimBackend:
+    name = "SIM"
+
+    def __init__(self):
+        self.state = "STOPPED"
+        self.t0 = time.time()
+        self.base_q = [0.0, -1.57, 1.57, -1.57, -1.57, 0.0]
+        self.base_pose = [0.25, -0.25, 0.30, 0.0, 3.14, 0.0]
+        self.q, self.pose = list(self.base_q), list(self.base_pose)
+
+    def _wobble(self):
+        if self.state == "PLAYING":
+            t = time.time() - self.t0
+            self.pose = [
+                self.base_pose[0] + 0.05 * math.sin(t),
+                self.base_pose[1] + 0.05 * math.cos(t),
+                self.base_pose[2] + 0.02 * math.sin(2 * t),
+            ] + self.base_pose[3:]
+            self.q = [self.base_q[0] + 0.2 * math.sin(t)] + self.base_q[1:]
+
+    def poll(self):
+        self._wobble()
+        return {
+            "program_state": self.state,
+            "program_name": "demo_pick_place.urp (sim)",
+            "mode": "RUNNING",
+            "safety": "NORMAL",
+            "faulted": False,
+            "pose": list(self.pose),
+            "q": list(self.q),
+        }
+
+    def program_state(self):
+        return self.state
+
+    def play(self):
+        self.state = "PLAYING"
+        return True, "Starting/Resuming program (sim)"
+
+    def pause(self):
+        if self.state == "PLAYING":
+            self.state = "PAUSED"
+        return True, "Pausing program (sim)"
+
+    def stop(self):
+        self.state = "STOPPED"
+        return True, "Stopped (sim)"
+
+    def tcp_pose(self):
+        self._wobble()
+        return list(self.pose)
+
+    def joints(self):
+        self._wobble()
+        return list(self.q)
+
+    def move_home(self, q, pose, abort, log):
+        start, n = list(self.q), 20
+        for i in range(1, n + 1):
+            if abort.is_set():
+                return False
+            self.q = [a + (b - a) * i / n for a, b in zip(start, q)]
+            time.sleep(0.06)
+        self.q, self.pose = list(q), list(pose)
+        self.base_q, self.base_pose = list(q), list(pose)
+        return True
+
+    def move_tcp(self, target_pose, speed, accel, abort, log):
+        start, n = list(self.pose), 12
+        for i in range(1, n + 1):
+            if abort.is_set():
+                return False
+            self.pose = [a + (b - a) * i / n for a, b in zip(start, target_pose)]
+            time.sleep(0.04)
+        self.pose = list(target_pose)
+        self.base_pose = list(target_pose)
+        return True
+
+    def jog_hold(self, vel6, accel, release_event, abort, guard=None, log=None):
+        dt, t0 = 0.04, time.time()
+        while not release_event.is_set() and not abort.is_set():
+            if time.time() - t0 > JOG_MAX_SECONDS:
+                break
+            if guard is not None:
+                why = guard()
+                if why:
+                    if log: log(f"Jog stopped: {why}")
+                    break
+            self.pose = [p + v * dt for p, v in zip(self.pose, vel6)]
+            self.base_pose = list(self.pose)
+            time.sleep(dt)
+
+    def close(self):
+        pass
+
+
+class StatusThread(threading.Thread):
+    def __init__(self, backend):
+        super().__init__(daemon=True)
+        self.backend, self.stop_flag = backend, threading.Event()
+        self.status = {
+            "conn": False, "error": "starting", "program_state": "UNKNOWN",
+            "program_name": "-", "mode": "-", "safety": "-", "faulted": False,
+            "pose": [0.0] * 6, "q": [0.0] * 6,
+        }
+
+    def run(self):
+        while not self.stop_flag.is_set():
+            try:
+                s = self.backend.poll()
+                s.update(conn=True, error="")
+            except Exception as e:
+                # keep last known pose, but mark disconnected AND faulted so nothing moves blindly
+                s = dict(self.status, conn=False, error=str(e) or type(e).__name__,
+                         program_state="UNKNOWN", faulted=True)
+            self.status = s
+            self.stop_flag.wait(0.5)
+
+
+# ================================================================= MEDIAPIPE GESTURE WORKER
+class Debouncer:
+    def __init__(self):
+        self.name, self.t0, self.fired = None, 0.0, False
+
+    def update(self, name, now):
+        if name not in GESTURES:
+            self.name, self.fired = None, False
+            return None, 0.0
+        if name != self.name:
+            self.name, self.t0, self.fired = name, now, False
+        prog = min((now - self.t0) / GESTURES[name]["hold"], 1.0)
+        if prog >= 1.0 and not self.fired:
+            self.fired = True
+            return name, 1.0
+        return None, prog
+
+
+def get_gesture_model():
+    os.makedirs("models", exist_ok=True)
+    path = os.path.join("models", GESTURE_MODEL[0])
+    if not os.path.exists(path) or os.path.getsize(path) < 1_000_000:
+        print(f"Downloading {GESTURE_MODEL[0]} ...")
+        tmp = path + ".part"
+        urllib.request.urlretrieve(GESTURE_MODEL[1], tmp)
+        os.replace(tmp, path)  # atomic: a failed download never leaves a corrupt model behind
+    return path
+
+
+class VisionWorker(threading.Thread):
+    def __init__(self, camera_idx, width, height, cmdq):
+        super().__init__(daemon=True)
+        self.camera_idx, self.width, self.height, self.cmdq = camera_idx, width, height, cmdq
+        self.stop_flag = threading.Event()
+        self.frame, self.frame_id = None, 0
+        self.gesture, self.progress, self.error = None, 0.0, ""
+
+    def _open(self):
+        cap, _ = open_camera_backend(self.camera_idx)
+        if cap is not None:
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+        return cap
+
+    def run(self):
+        rec = None
+        try:
+            rec = vision.GestureRecognizer.create_from_options(
+                vision.GestureRecognizerOptions(
+                    base_options=mp_python.BaseOptions(model_asset_path=get_gesture_model()),
+                    running_mode=vision.RunningMode.VIDEO,
+                    num_hands=1,
+                )
+            )
+        except Exception as e:
+            self.error = f"gesture model: {e}"
+            return
+
+        cap, fails, last_ts = None, 0, -1
+        t0, deb = time.time(), Debouncer()
+        try:
+            while not self.stop_flag.is_set():
+                if cap is None:
+                    cap = self._open()
+                    if cap is None:
+                        self.error = f"cannot open gesture camera {self.camera_idx} (retrying)"
+                        self.stop_flag.wait(1.0)
+                        continue
+                    fails = 0
+
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    fails += 1
+                    self.gesture, self.progress = None, 0.0
+                    deb.update(None, time.time())
+                    if fails >= 10:
+                        self.error = f"gesture camera {self.camera_idx} lost (reconnecting)"
+                        cap.release()
+                        cap = None
+                        self.stop_flag.wait(1.0)
+                    else:
+                        time.sleep(0.02)
+                    continue
+                fails = 0
+
+                try:
+                    ts = max(int((time.time() - t0) * 1000), last_ts + 1)  # must strictly increase
+                    last_ts = ts
+                    res = rec.recognize_for_video(
+                        mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)),
+                        ts,
+                    )
+                except Exception as e:
+                    self.error = f"recognition error: {e}"
+                    self.stop_flag.wait(0.2)
+                    continue
+                self.error = ""
+
+                name, score = None, 0.0
+                for g in res.gestures:
+                    if g and g[0].score >= GESTURE_MIN_SCORE and g[0].score > score:
+                        name, score = g[0].category_name, g[0].score
+                fired, prog = deb.update(name, time.time())
+                self.gesture, self.progress = name, prog
+                if fired:
+                    self.cmdq.put((GESTURES[fired]["cmd"], f"gesture {fired}"))
+                h, w = frame.shape[:2]
+                for lms in res.hand_landmarks:
+                    pts = [(int(l.x * w), int(l.y * h)) for l in lms]
+                    for a, b in HAND_CONNECTIONS:
+                        cv2.line(frame, pts[a], pts[b], (255, 255, 255), 2)
+                    for p in pts:
+                        cv2.circle(frame, p, 3, (0, 0, 255), -1)
+                self.frame = frame
+                self.frame_id += 1
+        finally:
+            if cap is not None:
+                cap.release()
+            try:
+                rec.close()
+            except Exception:
+                pass
+
+
+# ================================================================= SMART INSPECTION + TEACHABLE MACHINE WORKER
+class ObjectInspectionWorker(threading.Thread):
+    def __init__(self, camera_idx, res_str, model_path, labels_path):
+        super().__init__(daemon=True)
+        self.camera_idx = camera_idx
+        self.res_str = res_str
+        self.model_path = model_path
+        self.labels_path = labels_path
+        self.stop_flag = threading.Event()
+        self.prop_queue = queue.Queue()
+        self.cam_props = {}                      # re-applied after a camera reconnect
+
+        self.frame = None                        # annotated frame (for display)
+        self.raw_frame = None                    # untouched frame (snapshots / TM)
+        self.frame_id = 0
+        self.frame_time = 0.0                    # when the last good frame arrived
+        self.edges = None
+        self.mask = None
+        self.orig_size = (1280, 720)
+        self.roi = [128, 72, 1152, 648]
+
+        self.min_area = 1500.0
+        self.canny_low = 50
+        self.canny_high = 150
+        self.grayscale = False
+        self._kernel = np.ones((5, 5), np.uint8)
+
+        self.detected = []
+        self.counts = {"Circle": 0, "Square": 0, "Rectangle": 0, "Cylinder-like": 0}
+        self.selected_idx = 0
+        self.selected_center = None
+        self.pred_class = "-"
+        self.pred_conf = 0.0
+        self.tm_ready = False
+        self.model_status = "loading..."
+        self.error = ""
+        self.last_click_px = None
+
+    # ---- thread-safe setters used by the GUI
+    def set_property(self, name, value):
+        self.prop_queue.put(("prop", name, float(value)))
+
+    def set_resolution(self, res_str):
+        self.prop_queue.put(("res", res_str, 0))
+
+    def reset_roi(self):
+        w, h = self.orig_size
+        mx, my = int(w * 0.10), int(h * 0.10)
+        self.roi = [mx, my, w - mx, h - my]
+
+    def select(self, idx):
+        det = self.detected
+        if 0 <= idx < len(det):
+            self.selected_idx = idx
+            self.selected_center = det[idx]["center"]
+
+    # ---- Teachable Machine (runs in its own thread so it never slows the video loop)
+    def _load_tm_model(self):
+        if not os.path.exists(self.model_path) or not os.path.exists(self.labels_path):
+            self.tm_ready = False
+            self.model_status = f"Model not found ({self.model_path})"
+            return None, []
+        try:
+            try:
+                import tf_keras as keras          # legacy Keras 2: loads Teachable Machine .h5 reliably
+            except ImportError:
+                from tensorflow import keras
+
+            class PatchedDepthwiseConv2D(keras.layers.DepthwiseConv2D):
+                def __init__(self, *args, **kwargs):
+                    kwargs.pop("groups", None)
+                    super().__init__(*args, **kwargs)
+
+            model = keras.models.load_model(
+                self.model_path, compile=False,
+                custom_objects={"DepthwiseConv2D": PatchedDepthwiseConv2D},
+            )
+            with open(self.labels_path, "r", encoding="utf-8") as f:
+                labels = [line.strip() for line in f.readlines() if line.strip()]
+            self.tm_ready = True
+            self.model_status = f"Ready ({len(labels)} classes)"
+            return model, labels
+        except Exception as e:
+            self.tm_ready = False
+            self.model_status = f"Disabled: {e}"
+            return None, []
+
+    def _tm_loop(self):
+        model, names = self._load_tm_model()
+        if model is None or not names:
+            return
+        last_id = -1
+        while not self.stop_flag.is_set():
+            fid, frame = self.frame_id, self.raw_frame
+            if frame is None or fid == last_id:
+                self.stop_flag.wait(0.05)
+                continue
+            last_id = fid
+            try:
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                arr = cv2.resize(rgb, (224, 224), interpolation=cv2.INTER_AREA).astype(np.float32)
+                arr = (arr.reshape(1, 224, 224, 3) / 127.5) - 1.0
+                pred = np.asarray(model(arr, training=False))[0]
+                idx = int(np.argmax(pred))
+                raw = names[idx] if idx < len(names) else str(idx)
+                self.pred_class = raw[2:].strip() if len(raw) > 2 and raw[1] == " " else raw
+                self.pred_conf = float(pred[idx])
+                self.tm_ready = True
+            except Exception as e:
+                self.tm_ready = False
+                self.model_status = f"Predict error: {e}"
+                return
+            self.stop_flag.wait(0.1)
+
+    # ---- shape detection
+    def _detect_shapes(self, frame):
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = self.roi
+        x1, x2 = max(0, min(int(x1), w - 1)), max(1, min(int(x2), w))
+        y1, y2 = max(0, min(int(y1), h - 1)), max(1, min(int(y2), h))
+        if x2 <= x1: x2 = min(w, x1 + 10)
+        if y2 <= y1: y2 = min(h, y1 + 10)
+
+        mask = np.zeros((h, w), dtype=np.uint8)
+        mask[y1:y2, x1:x2] = 255
+
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        blur = cv2.GaussianBlur(gray, (5, 5), 0)
+        edges = cv2.Canny(blur, int(self.canny_low), int(self.canny_high))
+        edges = cv2.bitwise_and(edges, edges, mask=mask)
+        closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, self._kernel)  # bridge small gaps in outlines
+
+        contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        detected = []
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            if area < self.min_area:
+                continue
+            perimeter = cv2.arcLength(contour, True)
+            if perimeter == 0:
+                continue
+            approx = cv2.approxPolyDP(contour, 0.02 * perimeter, True)
+            bx, by, bw, bh = cv2.boundingRect(contour)
+            if bw == 0 or bh == 0:
+                continue
+            if bx <= x1 + 2 or by <= y1 + 2 or bx + bw >= x2 - 2 or by + bh >= y2 - 2:
+                continue
+            M = cv2.moments(contour)
+            if M["m00"] == 0:
+                continue
+            cx, cy = int(M["m10"] / M["m00"]), int(M["m01"] / M["m00"])
+            circularity = 4 * np.pi * area / (perimeter * perimeter)
+            aspect_ratio = bw / float(bh)
+
+            shape = "Unknown"
+            if circularity > 0.80:
+                shape = "Circle"
+            elif len(approx) == 4:
+                shape = "Square" if 0.90 <= aspect_ratio <= 1.10 else "Rectangle"
+            elif circularity > 0.45 and bh > bw * 1.15:
+                shape = "Cylinder-like"
+
+            if shape != "Unknown":
+                detected.append({
+                    "shape": shape, "center": (cx, cy),
+                    "bbox": (bx, by, bw, bh), "area": int(area), "contour": contour,
+                })
+        # stable ordering (row-major) so list indices don't shuffle from frame to frame
+        detected.sort(key=lambda o: (o["center"][1] // 40, o["center"][0]))
+        return detected, edges, mask
+
+    # ---- camera handling
+    def _apply_prop(self, cap, name, val):
+        if name == "focus":
+            cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)  # manual focus only takes effect with autofocus off
+        cap.set(CAMERA_PROPS[name], val)
+
+    def _set_resolution(self, cap, res_str):
+        rw, rh = map(int, res_str.split("x"))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, rw)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, rh)
+        ok, f = cap.read()
+        if ok and f is not None:
+            h, w = f.shape[:2]
+            self.orig_size = (w, h)
+            self.reset_roi()
+
+    def _open_cap(self):
+        cap, _ = open_camera_backend(self.camera_idx)
+        if cap is None:
+            return None
+        try:
+            self._set_resolution(cap, self.res_str)
+            for k, v in self.cam_props.items():
+                self._apply_prop(cap, k, v)
+        except Exception:
+            pass
+        return cap
+
+    def _drain_queue(self, cap):
+        while True:
+            try:
+                kind, key, val = self.prop_queue.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                if kind == "prop" and key in CAMERA_PROPS:
+                    self.cam_props[key] = val
+                    self._apply_prop(cap, key, val)
+                elif kind == "res":
+                    self.res_str = key
+                    self._set_resolution(cap, key)
+            except Exception:
+                pass
+
+    def run(self):
+        threading.Thread(target=self._tm_loop, daemon=True).start()
+        cap, fails = None, 0
+        try:
+            while not self.stop_flag.is_set():
+                if cap is None:
+                    cap = self._open_cap()
+                    if cap is None:
+                        self.error = f"cannot open object camera {self.camera_idx} (retrying)"
+                        self.stop_flag.wait(1.0)
+                        continue
+                    fails = 0
+
+                self._drain_queue(cap)
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    fails += 1
+                    if fails >= 10:
+                        self.error = f"object camera {self.camera_idx} lost (reconnecting)"
+                        cap.release()
+                        cap = None
+                        self.stop_flag.wait(1.0)
+                    else:
+                        time.sleep(0.02)
+                    continue
+                fails = 0
+                self.error = ""
+                try:
+                    self._process(frame)
+                except Exception as e:
+                    self.error = f"vision error: {e}"
+                    self.stop_flag.wait(0.1)
+        finally:
+            if cap is not None:
+                cap.release()
+
+    def _process(self, frame):
+        h, w = frame.shape[:2]
+        self.orig_size = (w, h)
+
+        detected, edges, mask = self._detect_shapes(frame)
+        counts = {"Circle": 0, "Square": 0, "Rectangle": 0, "Cylinder-like": 0}
+        for obj in detected:
+            counts[obj["shape"]] += 1
+
+        # keep the same physical object selected even if list order/count changes
+        sel_i = 0
+        if detected:
+            if 0 <= self.selected_idx < len(detected):
+                sel_i = self.selected_idx
+            if self.selected_center is not None:
+                sc = self.selected_center
+                d = [math.hypot(o["center"][0] - sc[0], o["center"][1] - sc[1]) for o in detected]
+                best = int(np.argmin(d))
+                if d[best] < 80:
+                    sel_i = best
+            self.selected_idx = sel_i
+            self.selected_center = detected[sel_i]["center"]
+
+        self.detected, self.counts = detected, counts
+        self.edges, self.mask = edges, mask
+
+        if self.grayscale:
+            display = cv2.cvtColor(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+        else:
+            display = frame.copy()
+
+        for i, obj in enumerate(detected):
+            shape = obj["shape"]
+            cx, cy = obj["center"]
+            bx, by, bw, bh = obj["bbox"]
+            is_sel = (i == sel_i)
+            box_col = (255, 0, 255) if is_sel else (255, 0, 0)
+            cv2.drawContours(display, [obj["contour"]], -1, (0, 255, 0), 2)
+            cv2.rectangle(display, (bx, by), (bx + bw, by + bh), box_col, 3 if is_sel else 2)
+            cv2.circle(display, (cx, cy), 5, (0, 0, 255), -1)
+            tag = f"#{i + 1} {shape}" + (" [TARGET]" if is_sel else "")
+            cv2.putText(display, tag, (bx, max(20, by - 8)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 0, 255) if is_sel else (0, 255, 255), 2)
+
+        x1, y1, x2, y2 = [int(v) for v in self.roi]
+        cv2.rectangle(display, (x1, y1), (x2, y2), (0, 255, 255), 2)
+        for px, py in ((x1, y1), (x2, y1), (x1, y2), (x2, y2)):
+            cv2.rectangle(display, (px - 6, py - 6), (px + 6, py + 6), (0, 255, 255), -1)
+
+        mx, my = w // 2, h // 2
+        cv2.line(display, (mx - 14, my), (mx + 14, my), (0, 255, 255), 1)
+        cv2.line(display, (mx, my - 14), (mx, my + 14), (0, 255, 255), 1)
+
+        if self.last_click_px is not None:
+            cv2.circle(display, self.last_click_px, 10, (0, 255, 0), 2)
+
+        if self.tm_ready and self.pred_class != "-":
+            banner = f"TM: {self.pred_class} ({self.pred_conf * 100:.1f}%)"
+            cv2.rectangle(display, (0, 0), (w, 28), (0, 0, 0), -1)
+            cv2.putText(display, banner, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
+
+        self.raw_frame = frame
+        self.frame = display
+        self.frame_time = time.time()
+        self.frame_id += 1
+
+
+# ================================================================= MAIN APP
+class App:
+    def __init__(self, root, args, backend):
+        self.root, self.args, self.backend = root, args, backend
+        self.cmdq, self.events = queue.Queue(), queue.Queue()
+        self.seq = "IDLE"              # IDLE | PENDING_ACK | HOMING | STARTING | ALIGNING | JOGGING
+        self.pending_action = None
+        self.pending_deadline = 0.0
+        self.abort = threading.Event()
+        self.jog_release = threading.Event()
+        self.motion_thread = None
+        self._closing = False
+        self._last_tick_err = 0.0
+
+        self.home = self.load_home()
+        self.calib_pts = []
+        self.calib_res = None          # camera resolution the calibration was captured at
+        self.affine_mat = None
+        self.load_calibration()
+        self.align_sequence = []
+
+        self.last_selected = None
+        self.last_obj_summary = []
+        self.vision = None
+        self.obj_vision = None
+        self._last_g_fid = self._last_o_fid = -1
+        self._edge_win = self._mask_win = False
+
+        self.dragging = False
+        self.drag_mode = None
+        self.drag_start = None
+
+        self.status_thread = StatusThread(backend)
+        self.status_thread.start()
+
+        self.build_ui()
+        self.bind_keyboard()
+        self.start_gesture_camera(args.camera)
+        self.start_object_camera(args.obj_camera)
+
+        self.log(
+            "INFO",
+            f"Started ({backend.name}). Home {'loaded' if self.home else 'NOT set'}. "
+            f"Calibration {'loaded' if self.affine_mat is not None else 'NOT set'}.",
+        )
+        self.align_log("INFO", "TM Object Center Alignment ready.")
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self.tick()
+
+    # ------------------------------------------------------------ SAFETY HELPERS
+    def robot_ready(self, what):
+        s = self.status_thread.status
+        if not s["conn"] or s["faulted"]:
+            self.log("ERR", f"Cannot {what}: robot not connected or faulted.")
+            return False
+        if s["mode"] != "RUNNING":
+            self.log("WARN", f"Cannot {what}: robot mode is {s['mode']} (needs RUNNING).")
+            return False
+        return True
+
+    def pose_limit_error(self, x, y, z):
+        if not all(math.isfinite(v) for v in (x, y, z)):
+            return "target is not a finite number"
+        r = math.hypot(x, y)
+        if r > self.args.max_reach:
+            return f"radius {r:.3f} m exceeds max reach limit {self.args.max_reach:.2f} m"
+        if r < MIN_REACH:
+            return f"radius {r:.3f} m too close to robot base (min {MIN_REACH:.2f} m)"
+        if not (self.args.z_min <= z <= self.args.z_max):
+            return f"z={z:.3f} m outside allowed range [{self.args.z_min:.2f}, {self.args.z_max:.2f}]"
+        return None
+
+    def jog_guard(self):
+        p = self.backend.tcp_pose()
+        r = math.hypot(p[0], p[1])
+        if r > self.args.max_reach + 0.02:
+            return f"max reach limit ({r:.3f} m)"
+        if not (self.args.z_min - 0.02 <= p[2] <= self.args.z_max + 0.02):
+            return f"Z limit (z={p[2]:.3f} m)"
+        return None
+
+    def _spawn(self, target, args=()):
+        self.motion_thread = threading.Thread(target=target, args=args, daemon=True)
+        self.motion_thread.start()
+
+    def _stop_program(self, log):
+        b = self.backend
+        if b.program_state() == "STOPPED":
+            return
+        log("Stopping loaded program ...")
+        b.stop()
+        t = time.time()
+        while b.program_state() != "STOPPED":
+            if self.abort.is_set():
+                raise InterruptedError("aborted while stopping program")
+            if time.time() - t > 5:
+                raise RuntimeError("program did not stop within 5 s")
+            time.sleep(0.2)
+
+    # ------------------------------------------------------------ RESPONSIVE UI
+    def build_ui(self):
+        r = self.root
+        r.title("UR3e Gesture Control + Smart Vision Inspection + TM Center Tracking")
+        r.minsize(1024, 620)
+        try:
+            r.state("zoomed")
+        except tk.TclError:
+            sw, sh = r.winfo_screenwidth(), r.winfo_screenheight()
+            r.geometry(f"{int(sw * 0.95)}x{int(sh * 0.90)}+20+10")
+
+        paned = ttk.PanedWindow(r, orient="horizontal")
+        paned.pack(fill="both", expand=True, padx=4, pady=4)
+
+        left_outer = ttk.Frame(paned, width=GEST_W + 46)
+        right_outer = ttk.Frame(paned)
+        paned.add(left_outer, weight=0)
+        paned.add(right_outer, weight=1)
+
+        left = make_scrollable(left_outer)
+
+        g_frame = ttk.LabelFrame(left, text="1. MediaPipe Gesture Camera", padding=4)
+        g_frame.pack(fill="x", pady=(0, 6))
+
+        self.gest_canvas = tk.Canvas(g_frame, width=GEST_W, height=GEST_H, bg="black", highlightthickness=0)
+        self.gest_canvas.pack()
+        self.gest_img_id = self.gest_canvas.create_image(0, 0, anchor="nw")
+
+        cam_bar = ttk.Frame(g_frame)
+        cam_bar.pack(fill="x", pady=(4, 2))
+        ttk.Label(cam_bar, text="Gesture Cam:").pack(side="left")
+        self.cam_var = tk.StringVar(value=str(self.args.camera))
+        ttk.Spinbox(cam_bar, from_=0, to=9, width=4, textvariable=self.cam_var).pack(side="left", padx=4)
+        b_gsw = ttk.Button(cam_bar, text="Switch", command=self.on_switch_gesture_camera)
+        b_gsw.pack(side="left")
+        ToolTip(b_gsw, "Switch webcam index for MediaPipe hand gestures.")
+
+        self.g_text = tk.StringVar(value="Gesture: -")
+        ttk.Label(g_frame, textvariable=self.g_text, font=("Segoe UI", 9, "bold")).pack(anchor="w")
+        self.g_bar = ttk.Progressbar(g_frame, maximum=100, length=GEST_W)
+        self.g_bar.pack(fill="x", pady=(2, 0))
+
+        o_frame = ttk.LabelFrame(left, text="2. Smart Vision Inspection & TCP Alignment Camera", padding=4)
+        o_frame.pack(fill="x")
+
+        self.obj_canvas = tk.Canvas(
+            o_frame, width=OBJ_W, height=OBJ_H, bg="black", highlightthickness=0, cursor="crosshair"
+        )
+        self.obj_canvas.pack()
+        self.obj_img_id = self.obj_canvas.create_image(0, 0, anchor="nw")
+        self.obj_canvas.bind("<ButtonPress-1>", self.on_obj_mouse_down)
+        self.obj_canvas.bind("<B1-Motion>", self.on_obj_mouse_drag)
+        self.obj_canvas.bind("<ButtonRelease-1>", self.on_obj_mouse_up)
+        ToolTip(
+            self.obj_canvas,
+            "Normal mode: Click a detected shape (or any point) to align TCP above it.\n"
+            "Edit ROI mode: Drag yellow ROI to move/resize.\n"
+            "Calibration mode: Click visible TCP tip to record a calibration point.",
+        )
+
+        ocam_bar = ttk.Frame(o_frame)
+        ocam_bar.pack(fill="x", pady=(4, 2))
+        ttk.Label(ocam_bar, text="Object Cam:").pack(side="left")
+        self.obj_cam_var = tk.StringVar(value=str(self.args.obj_camera))
+        ttk.Spinbox(ocam_bar, from_=0, to=9, width=4, textvariable=self.obj_cam_var).pack(side="left", padx=4)
+        b_osw = ttk.Button(ocam_bar, text="Switch", command=self.on_switch_object_camera)
+        b_osw.pack(side="left")
+        ToolTip(b_osw, "Switch webcam index for Smart Vision Inspection & Teachable Machine.")
+
+        b_ctr = ttk.Button(ocam_bar, text="Align Center", command=self.on_align_center)
+        b_ctr.pack(side="right")
+        ToolTip(b_ctr, "Move robot TCP above the center crosshair of the Object Camera.")
+
+        self.obj_text = tk.StringVar(value="TM: - | Parts: 0")
+        ttk.Label(o_frame, textvariable=self.obj_text, font=("Segoe UI", 9, "bold"), wraplength=OBJ_W).pack(anchor="w")
+
+        self.nb = ttk.Notebook(right_outer)
+        self.nb.pack(fill="both", expand=True)
+
+        tab_ctrl_outer = ttk.Frame(self.nb)
+        tab_tm_outer = ttk.Frame(self.nb)
+        tab_cam_outer = ttk.Frame(self.nb)
+        tab_calib_outer = ttk.Frame(self.nb)
+
+        self.nb.add(tab_ctrl_outer, text="Control & Log")
+        self.nb.add(tab_tm_outer, text="TM Center Align")
+        self.nb.add(tab_cam_outer, text="Camera Control")
+        self.nb.add(tab_calib_outer, text="TCP Calibration & Jog")
+
+        self._build_control_tab(make_scrollable(tab_ctrl_outer))
+        self._build_tm_align_tab(make_scrollable(tab_tm_outer))
+        self._build_camera_tab(make_scrollable(tab_cam_outer))
+        self._build_calibration_tab(make_scrollable(tab_calib_outer))
+
+    def _build_control_tab(self, parent):
+        sf = ttk.LabelFrame(parent, text="Status", padding=6)
+        sf.pack(fill="x")
+        sf.columnconfigure(1, weight=1)
+        self.sv = {}
+        for i, key in enumerate(["Connection", "Robot mode", "Safety", "Program", "Program state",
+                                 "Sequence", "TCP"]):
+            ttk.Label(sf, text=key + ":").grid(row=i, column=0, sticky="w", padx=(0, 6))
+            self.sv[key] = tk.StringVar(value="-")
+            lbl = tk.Label(sf, textvariable=self.sv[key], anchor="w")
+            lbl.grid(row=i, column=1, sticky="ew")
+            self.sv[key + "_lbl"] = lbl
+
+        hf = ttk.LabelFrame(parent, text="Home position", padding=6)
+        hf.pack(fill="x", pady=4)
+        self.home_text = tk.StringVar()
+        ttk.Label(hf, textvariable=self.home_text).pack(anchor="w")
+        hrow = ttk.Frame(hf)
+        hrow.pack(fill="x", pady=(3, 0))
+        self.set_home_btn = ttk.Button(hrow, text="Set HOME from current TCP", command=self.on_set_home)
+        self.set_home_btn.pack(side="left")
+        ToolTip(self.set_home_btn, "Saves current TCP & joint angles as HOME (program must be paused/stopped).")
+
+        self.require_ack = tk.BooleanVar(value=True)
+        chk_ack = ttk.Checkbutton(
+            hrow, text="Require keyboard ACK (Enter / Y) before HOME & START", variable=self.require_ack
+        )
+        chk_ack.pack(side="left", padx=10)
+        ToolTip(chk_ack, "HOME and START gestures wait for Enter/Y on the keyboard before moving.")
+        self.refresh_home_label()
+
+        bf = ttk.LabelFrame(parent, text="Manual commands (same rules as gestures)", padding=6)
+        bf.pack(fill="x")
+        for c_i in range(4):
+            bf.columnconfigure(c_i, weight=1)
+        btn_defs = [
+            ("START",  "START",        "Restart program from HOME (requires ACK)."),
+            ("RESUME", "RESUME",       "Continue a PAUSED program."),
+            ("PAUSE",  "PAUSE",        "Bypass: Pause program or abort active motion."),
+            ("STOP",   "STOP",         "Bypass: Stop program immediately or abort motion."),
+            ("HOME",   "HOME",         "Move robot to stored HOME (requires ACK)."),
+            ("ALIGN",  "ALIGN",        "Align TCP above selected/next detected object."),
+            ("ACK",    "ACK (Enter)",  "Confirm pending HOME or START."),
+            ("CANCEL", "CANCEL (Esc)", "Cancel pending HOME or START."),
+        ]
+        for idx, (cmd, label, tip) in enumerate(btn_defs):
+            b = ttk.Button(bf, text=label, command=lambda c=cmd: self.submit(c, "GUI button"))
+            b.grid(row=idx // 4, column=idx % 4, sticky="ew", padx=2, pady=2)
+            ToolTip(b, tip)
+
+        tf = ttk.LabelFrame(parent, text="Gesture commands (ACK is Keyboard-only: Enter / Y)", padding=6)
+        tf.pack(fill="x", pady=4)
+        cols = ("gesture", "command", "hold", "type", "rule")
+        self.tree = ttk.Treeview(tf, columns=cols, show="headings", height=len(GESTURES), selectmode="browse")
+        for c, wd in zip(cols, (85, 65, 45, 75, 220)):
+            self.tree.heading(c, text=c.capitalize())
+            self.tree.column(c, width=wd, anchor="w", stretch=(c == "rule"))
+        for g, d in GESTURES.items():
+            self.tree.insert(
+                "", "end", iid=g,
+                values=(g, d["cmd"], f"{d['hold']:.1f}s",
+                        "BYPASS" if d["bypass"] else "sequenced", d["rule"]),
+            )
+        self.tree.tag_configure("bypass", foreground="#c0392b")
+        for g, d in GESTURES.items():
+            if d["bypass"]:
+                self.tree.item(g, tags=("bypass",))
+        self.tree.pack(fill="x")
+
+        qf = ttk.LabelFrame(parent, text="HOME / START sequence", padding=6)
+        qf.pack(fill="x")
+        self.step_lbls = []
+        for s in STEPS:
+            l = tk.Label(qf, text=s, relief="groove", padx=4, pady=2, bg="#ecf0f1")
+            l.pack(side="left", expand=True, fill="x", padx=2)
+            self.step_lbls.append(l)
+
+        lf = ttk.LabelFrame(parent, text="Main Log", padding=4)
+        lf.pack(fill="both", expand=True, pady=4)
+        self.logbox = tk.Text(lf, height=9, state="disabled", wrap="word")
+        sb = ttk.Scrollbar(lf, command=self.logbox.yview)
+        self.logbox.configure(yscrollcommand=sb.set)
+        self.logbox.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        for tag, col in {
+            "BYPASS": "#c0392b", "SEQ": "#2471a3", "ACK": "#1e8449",
+            "WARN": "#b9770e", "ERR": "#c0392b", "INFO": "#444444",
+        }.items():
+            self.logbox.tag_configure(tag, foreground=col)
+        self.logbox.tag_configure("ERR", font=("Segoe UI", 9, "bold"))
+
+    # ------------------------------------------------------------ TM OBJECT CENTER ALIGN TAB
+    def _build_tm_align_tab(self, parent):
+        pf = ttk.LabelFrame(parent, text="Current Program & Alignment Mode", padding=6)
+        pf.pack(fill="x", pady=(0, 4))
+
+        self.tm_prog_var = tk.StringVar(value="Program: -  |  State: UNKNOWN")
+        ttk.Label(pf, textvariable=self.tm_prog_var, font=("Segoe UI", 10, "bold")).pack(anchor="w")
+
+        self.tm_status_var = tk.StringVar(value="Teachable Machine: -")
+        ttk.Label(pf, textvariable=self.tm_status_var).pack(anchor="w", pady=(2, 4))
+
+        self.bypass_prog_var = tk.BooleanVar(value=True)
+        chk_byp = ttk.Checkbutton(
+            pf,
+            text="Bypass loaded Polyscope program (run ONLY sequenced object center TCP alignment)",
+            variable=self.bypass_prog_var,
+        )
+        chk_byp.pack(anchor="w")
+        ToolTip(
+            chk_byp,
+            "When checked, running the alignment sequence automatically stops/bypasses the loaded "
+            "Polyscope program and executes only the queued object center alignments.",
+        )
+
+        ctrl = ttk.Frame(parent)
+        ctrl.pack(fill="x", pady=4)
+        b_add = ttk.Button(ctrl, text="Add Selected", command=self.on_seq_add_selected)
+        b_add.pack(side="left", padx=2)
+        ToolTip(b_add, "Add the currently highlighted detected object to the alignment sequence.")
+
+        b_add_all = ttk.Button(ctrl, text="Add All Detected", command=self.on_seq_add_all)
+        b_add_all.pack(side="left", padx=2)
+        ToolTip(b_add_all, "Queue all currently detected objects in the ROI.")
+
+        ttk.Button(ctrl, text="Clear", command=self.on_seq_clear).pack(side="left", padx=2)
+
+        b_run = ttk.Button(ctrl, text="Run Sequence", command=self.on_seq_run)
+        b_run.pack(side="right", padx=2)
+        ToolTip(b_run, "Move robot TCP sequentially above every object in the Sequence View.")
+
+        ttk.Button(ctrl, text="Stop", command=lambda: self.submit("STOP", "TM Align Tab")).pack(side="right", padx=2)
+
+        sf = ttk.LabelFrame(parent, text="Sequence View (Queued Object Center Targets)", padding=6)
+        sf.pack(fill="x", pady=4)
+        cols = ("idx", "target", "px", "status")
+        self.seq_tree = ttk.Treeview(sf, columns=cols, show="headings", height=7)
+        for c, title, wd in zip(cols, ("#", "Target Object / TM Class", "Center (u, v)", "Status"), (36, 220, 100, 95)):
+            self.seq_tree.heading(c, text=title)
+            self.seq_tree.column(c, width=wd, anchor="w" if c == "target" else "center", stretch=(c == "target"))
+        self.seq_tree.pack(fill="x")
+
+        alf = ttk.LabelFrame(parent, text="Object Center Alignment Log", padding=4)
+        alf.pack(fill="both", expand=True, pady=4)
+        self.align_logbox = tk.Text(alf, height=11, state="disabled", wrap="word")
+        sb = ttk.Scrollbar(alf, command=self.align_logbox.yview)
+        self.align_logbox.configure(yscrollcommand=sb.set)
+        self.align_logbox.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        for tag, col in {
+            "SEQ": "#2471a3", "ACK": "#1e8449", "WARN": "#b9770e", "ERR": "#c0392b", "INFO": "#444444",
+        }.items():
+            self.align_logbox.tag_configure(tag, foreground=col)
+
+    def align_log(self, level, text):
+        line = f"{time.strftime('%H:%M:%S')} [{level:5s}] {text}"
+        self.align_logbox.configure(state="normal")
+        self.align_logbox.insert("end", line + "\n", level)
+        self.align_logbox.see("end")
+        self.align_logbox.configure(state="disabled")
+
+    def refresh_seq_tree(self):
+        for item in self.seq_tree.get_children():
+            self.seq_tree.delete(item)
+        for i, item in enumerate(self.align_sequence, start=1):
+            u, v = item["px"]
+            self.seq_tree.insert("", "end", values=(i, item["label"], f"({u}, {v})", item["status"]))
+
+    def _queue_item(self, obj):
+        tm = self.obj_vision
+        tm_tag = f" / {tm.pred_class}" if tm.tm_ready else ""
+        self.align_sequence.append({"label": f"{obj['shape']}{tm_tag}", "px": obj["center"], "status": "PENDING"})
+
+    def on_seq_add_selected(self):
+        if self.seq == "ALIGNING":
+            return self.align_log("WARN", "Wait for the running sequence to finish before adding targets.")
+        det = list(self.obj_vision.detected) if self.obj_vision else []
+        if not det:
+            return self.align_log("WARN", "No detected objects in ROI to add.")
+        idx = self.obj_vision.selected_idx if 0 <= self.obj_vision.selected_idx < len(det) else 0
+        self._queue_item(det[idx])
+        self.refresh_seq_tree()
+        self.align_log("INFO", f"Queued #{len(self.align_sequence)}: {det[idx]['shape']} at {det[idx]['center']}.")
+
+    def on_seq_add_all(self):
+        if self.seq == "ALIGNING":
+            return self.align_log("WARN", "Wait for the running sequence to finish before adding targets.")
+        det = list(self.obj_vision.detected) if self.obj_vision else []
+        if not det:
+            return self.align_log("WARN", "No detected objects in ROI to add.")
+        for obj in det:
+            self._queue_item(obj)
+        self.refresh_seq_tree()
+        self.align_log("INFO", f"Queued {len(det)} detected objects.")
+
+    def on_seq_clear(self):
+        if self.seq == "ALIGNING":
+            return self.align_log("WARN", "Stop the active alignment sequence before clearing.")
+        self.align_sequence.clear()
+        self.refresh_seq_tree()
+        self.align_log("INFO", "Alignment sequence cleared.")
+
+    def _read_align_params(self):
+        hover_z = float(self.hover_z_var.get())
+        speed = float(self.align_spd_var.get())
+        if not (0.005 <= speed <= 0.5):
+            raise ValueError("speed out of range")
+        return hover_z, speed
+
+    def pixel_to_target(self, u, v, hover_z):
+        """Pixel -> validated [x, y, z] target in robot base frame, or None (reason is logged)."""
+        if self.affine_mat is None:
+            self.log("WARN", "Not calibrated yet - open 'TCP Calibration & Jog' tab first.")
+            return None
+        ov = self.obj_vision
+        if ov is None or ov.frame is None or time.time() - ov.frame_time > FRAME_MAX_AGE:
+            self.log("ERR", "Object camera feed is stale/unavailable - refusing to move.")
+            return None
+        if self.calib_res is not None and tuple(ov.orig_size) != tuple(self.calib_res):
+            self.log("ERR", f"Camera resolution {tuple(ov.orig_size)} differs from calibration "
+                            f"{tuple(self.calib_res)} - restore the resolution or recalibrate.")
+            return None
+        xy = self.affine_mat @ np.array([float(u), float(v), 1.0])
+        why = self.pose_limit_error(float(xy[0]), float(xy[1]), hover_z)
+        if why:
+            self.log("ERR", f"Target rejected: {why}.")
+            return None
+        return [float(xy[0]), float(xy[1]), hover_z]
+
+    def on_seq_run(self):
+        if not self.align_sequence:
+            return self.align_log("WARN", "Sequence is empty - add at least one detected object first.")
+        if self.seq != "IDLE":
+            return self.align_log("WARN", f"Cannot start sequence while robot is {self.seq}.")
+        if not self.robot_ready("run sequence"):
+            return
+        s = self.status_thread.status
+        if not self.bypass_prog_var.get() and s["program_state"] == "PLAYING":
+            return self.align_log("WARN", "Loaded program is PLAYING. Enable 'Bypass loaded Polyscope program' or stop it first.")
+        try:
+            hover_z, speed = self._read_align_params()
+        except ValueError:
+            return self.align_log("ERR", "Invalid Safe Hover Z or Align Speed (speed must be 0.005-0.5 m/s).")
+
+        items = list(self.align_sequence)
+        for item in items:  # validate EVERY target before the robot moves at all
+            tgt = self.pixel_to_target(item["px"][0], item["px"][1], hover_z)
+            if tgt is None:
+                return self.align_log("ERR", f"Sequence not started: target {item['label']} {item['px']} is invalid.")
+            item["target"], item["status"] = tgt, "PENDING"
+        self.refresh_seq_tree()
+        self.align_log("SEQ", f"Starting alignment sequence ({len(items)} targets, bypass={self.bypass_prog_var.get()}).")
+        self._start_align(items, speed, tree=True)
+
+    def _start_align(self, items, speed, tree):
+        self.seq = "ALIGNING"
+        self.abort.clear()
+        self._spawn(self._align_worker, (items, speed, tree))
+
+    def _align_worker(self, items, speed, tree):
+        ev, b = self.events, self.backend
+        if tree:
+            lg = lambda lvl, m: ev.put(("align_log", lvl, m))
+        else:
+            def lg(lvl, m):
+                ev.put(("log", lvl, m))
+                ev.put(("align_log", lvl, m))
+        refresh = (lambda: ev.put(("refresh_seq", None, None))) if tree else (lambda: None)
+        item = None
+        try:
+            self._stop_program(lambda m: lg("INFO", m))
+            cur = b.tcp_pose()
+            for i, item in enumerate(items):
+                if self.abort.is_set():
+                    raise InterruptedError("aborted by user")
+                item["status"] = "ALIGNING"
+                refresh()
+                x, y, z = item["target"]
+                lg("SEQ", f"[{i + 1}/{len(items)}] {item['label']} -> x={x:+.3f}, y={y:+.3f}, z={z:+.3f}")
+                ok = b.move_tcp([x, y, z, cur[3], cur[4], cur[5]], speed, ALIGN_ACCEL, self.abort,
+                                lambda m: lg("INFO", m))
+                if not ok:
+                    item["status"] = "ABORTED"
+                    raise InterruptedError("motion aborted")
+                item["status"] = "DONE"
+                refresh()
+                if i < len(items) - 1:
+                    time.sleep(0.4)
+            lg("ACK", "TCP aligned above target." if len(items) == 1 else "Alignment sequence completed.")
+        except InterruptedError as e:
+            lg("WARN", f"Alignment stopped: {e}.")
+        except Exception as e:
+            if item is not None:
+                item["status"] = "FAILED"
+            lg("ERR", f"Alignment failed: {e}")
+        finally:
+            refresh()
+            ev.put(("seq", "IDLE"))
+
+    # ------------------------------------------------------------ CAMERA CONTROL TAB
+    def _build_camera_tab(self, parent):
+        top = ttk.Frame(parent)
+        top.pack(fill="x", pady=(0, 4))
+
+        hw = ttk.LabelFrame(top, text="Camera Hardware & Display", padding=6)
+        hw.pack(side="left", fill="both", expand=True, padx=(0, 4))
+
+        self.focus_var = tk.DoubleVar(value=0)
+        self.zoom_var = tk.DoubleVar(value=0)
+        self.bright_var = tk.DoubleVar(value=128)
+        self.contrast_var = tk.DoubleVar(value=128)
+        self._add_slider(hw, "Focus", self.focus_var, 0, 255, lambda v: self._set_cam_prop("focus", v))
+        self._add_slider(hw, "Zoom", self.zoom_var, 0, 100, lambda v: self._set_cam_prop("zoom", v))
+        self._add_slider(hw, "Brightness", self.bright_var, 0, 255, lambda v: self._set_cam_prop("brightness", v))
+        self._add_slider(hw, "Contrast", self.contrast_var, 0, 255, lambda v: self._set_cam_prop("contrast", v))
+
+        opt_row = ttk.Frame(hw)
+        opt_row.pack(fill="x", pady=4)
+        self.gray_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(opt_row, text="Grayscale View", variable=self.gray_var, command=self._sync_vision_params).pack(side="left")
+        ttk.Button(opt_row, text="Capture Snapshot", command=self.on_capture_snapshot).pack(side="right")
+
+        res_row = ttk.Frame(hw)
+        res_row.pack(fill="x", pady=(4, 0))
+        ttk.Label(res_row, text="Res:").pack(side="left")
+        self.res_var = tk.StringVar(value=self.args.obj_res)
+        cb_res = ttk.Combobox(
+            res_row, values=("640x480", "800x600", "1280x720", "1920x1080"),
+            textvariable=self.res_var, state="readonly", width=10,
+        )
+        cb_res.pack(side="left", padx=4)
+        cb_res.bind("<<ComboboxSelected>>", lambda _e: self.on_change_obj_resolution())
+        ttk.Button(res_row, text="Scan Cams", command=self.on_scan_cameras).pack(side="right")
+
+        det = ttk.LabelFrame(top, text="ROI & Shape Detection", padding=6)
+        det.pack(side="left", fill="both", expand=True, padx=(4, 0))
+
+        self.roi_edit_mode = tk.BooleanVar(value=False)
+        ttk.Checkbutton(det, text="Edit ROI Mode (drag/resize)", variable=self.roi_edit_mode).pack(anchor="w")
+
+        self.min_area_var = tk.DoubleVar(value=1500)
+        self.canny_low_var = tk.DoubleVar(value=50)
+        self.canny_high_var = tk.DoubleVar(value=150)
+        self._add_slider(det, "Min Area", self.min_area_var, 100, 20000, self._sync_vision_params)
+        self._add_slider(det, "Canny Low", self.canny_low_var, 0, 255, self._sync_vision_params)
+        self._add_slider(det, "Canny High", self.canny_high_var, 0, 255, self._sync_vision_params)
+
+        chk_row = ttk.Frame(det)
+        chk_row.pack(fill="x", pady=4)
+        self.show_mask_var = tk.BooleanVar(value=False)
+        self.show_edges_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(chk_row, text="Mask", variable=self.show_mask_var).pack(side="left", padx=(0, 6))
+        ttk.Checkbutton(chk_row, text="Edges", variable=self.show_edges_var).pack(side="left")
+        ttk.Button(chk_row, text="Reset ROI", command=self.on_reset_roi).pack(side="right")
+
+        dash = ttk.LabelFrame(parent, text="Detected Objects (Select Target for ALIGN / Sequence)", padding=6)
+        dash.pack(fill="both", expand=True, pady=4)
+
+        cnt_row = ttk.Frame(dash)
+        cnt_row.pack(fill="x", pady=(0, 4))
+        self.total_parts_var = tk.StringVar(value="Total: 0")
+        ttk.Label(cnt_row, textvariable=self.total_parts_var, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 10))
+        self.shape_vars = {}
+        for sh in ("Circle", "Square", "Rectangle", "Cylinder-like"):
+            sv = tk.StringVar(value=f"{sh}: 0")
+            self.shape_vars[sh] = sv
+            ttk.Label(cnt_row, textvariable=sv).pack(side="left", padx=5)
+
+        self.obj_listbox = tk.Listbox(dash, height=10, font=("Consolas", 9), exportselection=False)
+        sb = ttk.Scrollbar(dash, command=self.obj_listbox.yview)
+        self.obj_listbox.configure(yscrollcommand=sb.set)
+        self.obj_listbox.bind("<<ListboxSelect>>", self.on_select_target_object)
+        self.obj_listbox.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+    def _add_slider(self, parent, label, var, lo, hi, cmd):
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=1)
+        ttk.Label(row, text=label, width=10).pack(side="left")
+        ttk.Scale(row, from_=lo, to=hi, variable=var, command=lambda v: cmd(v)).pack(side="left", fill="x", expand=True)
+
+    # ------------------------------------------------------------ CALIBRATION & HOLD-TO-MOVE JOG TAB
+    def _build_calibration_tab(self, parent):
+        jf = ttk.LabelFrame(parent, text="Polyscope-Style TCP Jogging (Hold to Move, Release to Stop)", padding=6)
+        jf.pack(fill="x", pady=(0, 6))
+
+        jtop = ttk.Frame(jf)
+        jtop.pack(fill="x", pady=(0, 6))
+
+        ttk.Label(jtop, text="Feature:").pack(side="left")
+        self.jog_feature_var = tk.StringVar(value="Base")
+        cb_feat = ttk.Combobox(jtop, textvariable=self.jog_feature_var, values=("Base", "Tool"), state="readonly", width=7)
+        cb_feat.pack(side="left", padx=(4, 14))
+        ToolTip(cb_feat, "Choose coordinate reference frame: Base frame or current Tool (TCP) frame.")
+
+        self.jog_speed_pct = tk.DoubleVar(value=30.0)
+        self.jog_speed_lbl = tk.StringVar(value="Safe Speed: 30% (0.03 m/s)")
+        ttk.Label(jtop, textvariable=self.jog_speed_lbl, width=23).pack(side="left")
+        sc_spd = ttk.Scale(
+            jtop, from_=10, to=100, variable=self.jog_speed_pct,
+            command=lambda v: self.jog_speed_lbl.set(
+                f"Safe Speed: {int(float(v))}% ({(float(v)/100.0)*JOG_SAFE_MAX_SPEED:.2f} m/s)"
+            ),
+        )
+        sc_spd.pack(side="left", fill="x", expand=True, padx=4)
+        ToolTip(sc_spd, f"Hold-to-move speed (capped at safe max {JOG_SAFE_MAX_SPEED:.2f} m/s).")
+
+        jgrid = ttk.Frame(jf)
+        jgrid.pack(pady=2)
+        pad_buttons = [
+            ("▲ Y+", (0, 1, 0),  0, 1, "Hold to jog +Y"),
+            ("◄ X-", (-1, 0, 0), 1, 0, "Hold to jog -X"),
+            ("► X+", (1, 0, 0),  1, 2, "Hold to jog +X"),
+            ("▼ Y-", (0, -1, 0), 2, 1, "Hold to jog -Y"),
+            ("▲ Z+", (0, 0, 1),  0, 4, "Hold to jog +Z (Up)"),
+            ("▼ Z-", (0, 0, -1), 2, 4, "Hold to jog -Z (Down)"),
+        ]
+        for text, vec, row, col, tip in pad_buttons:
+            b = ttk.Button(jgrid, text=text, width=9)
+            b.grid(row=row, column=col, padx=4, pady=3)
+            b.bind("<ButtonPress-1>", lambda _e, v=vec, t=text: self.on_jog_press(v, t))
+            b.bind("<ButtonRelease-1>", self.on_jog_release)
+            b.bind("<Leave>", self.on_jog_release)
+            ToolTip(b, f"{tip} in selected Feature frame. Release to stop immediately.")
+        ttk.Label(jgrid, text="  TCP  ", font=("Segoe UI", 9, "bold")).grid(row=1, column=1)
+        ttk.Label(jgrid, text="      ").grid(row=1, column=3)
+
+        cfg = ttk.LabelFrame(parent, text="TCP Camera Calibration & Alignment", padding=6)
+        cfg.pack(fill="x", pady=4)
+
+        self.calib_mode = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            cfg, text="Calibration Click Mode (clicks on Object Camera record TCP points)",
+            variable=self.calib_mode,
+        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 6))
+
+        ttk.Label(cfg, text="Safe Hover Z (m):").grid(row=1, column=0, sticky="w")
+        self.hover_z_var = tk.StringVar(value="0.200")
+        ttk.Entry(cfg, textvariable=self.hover_z_var, width=8).grid(row=1, column=1, sticky="w", padx=(4, 10))
+        ttk.Button(cfg, text="Use Current Z", command=self.on_use_current_z).grid(row=1, column=2, sticky="w", padx=4)
+
+        ttk.Label(cfg, text="Align Speed (m/s):").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        self.align_spd_var = tk.StringVar(value=str(ALIGN_SPEED))
+        ttk.Entry(cfg, textvariable=self.align_spd_var, width=8).grid(row=2, column=1, sticky="w", padx=(4, 10), pady=(6, 0))
+
+        self.calib_status_var = tk.StringVar(value="Status: NOT calibrated")
+        ttk.Label(parent, textvariable=self.calib_status_var, font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=4)
+
+        pt_frame = ttk.LabelFrame(parent, text="Captured Calibration Points (min 3, spread them out - not in a line)", padding=6)
+        pt_frame.pack(fill="both", expand=True, pady=4)
+        cols = ("idx", "px_u", "px_v", "rob_x", "rob_y")
+        self.calib_tree = ttk.Treeview(pt_frame, columns=cols, show="headings", height=6)
+        for c, title, wd in zip(cols, ("#", "Pixel U", "Pixel V", "Robot X (m)", "Robot Y (m)"), (36, 75, 75, 100, 100)):
+            self.calib_tree.heading(c, text=title)
+            self.calib_tree.column(c, width=wd, anchor="center")
+        self.calib_tree.pack(fill="both", expand=True)
+
+        btn_row = ttk.Frame(parent)
+        btn_row.pack(fill="x", pady=6)
+        ttk.Button(btn_row, text="Compute & Save Calibration", command=self.on_solve_calibration).pack(side="left", padx=2)
+        ttk.Button(btn_row, text="Remove Last Point", command=self.on_remove_last_calib_pt).pack(side="left", padx=4)
+        ttk.Button(btn_row, text="Reset Calibration", command=self.on_reset_calibration).pack(side="left", padx=4)
+
+        self.refresh_calib_ui()
+
+    # ------------------------------------------------------------ HOLD-TO-MOVE JOGGING
+    def on_jog_press(self, vec, label):
+        if self.seq != "IDLE":
+            return self.log("WARN", f"Cannot jog while sequence is {self.seq}.")
+        if not self.robot_ready("jog"):
+            return
+        if self.status_thread.status["program_state"] == "PLAYING":
+            return self.log("WARN", "Cannot jog while program is PLAYING - pause or stop it first.")
+
+        speed = max(0.01, (float(self.jog_speed_pct.get()) / 100.0) * JOG_SAFE_MAX_SPEED)
+        feature = self.jog_feature_var.get()
+        vel = np.array([vec[0] * speed, vec[1] * speed, vec[2] * speed], dtype=np.float64)
+
+        try:
+            if feature == "Tool":
+                cur = self.backend.tcp_pose()
+                rot_mat, _ = cv2.Rodrigues(np.array(cur[3:6], dtype=np.float64))
+                vel = rot_mat @ vel
+        except Exception as e:
+            return self.log("ERR", f"Cannot jog: {e}")
+
+        vel6 = [float(vel[0]), float(vel[1]), float(vel[2]), 0.0, 0.0, 0.0]
+        self.seq = "JOGGING"
+        self.abort.clear()
+        self.jog_release.clear()
+        self.log("SEQ", f"Jogging {label} ({feature}) @ {speed:.2f} m/s ...")
+        self._spawn(self._jog_hold_worker, (vel6, label))
+
+    def on_jog_release(self, _event=None):
+        if self.seq == "JOGGING":
+            self.jog_release.set()
+
+    def _jog_hold_worker(self, vel6, label):
+        ev = self.events
+        try:
+            self.backend.jog_hold(vel6, JOG_ACCEL, self.jog_release, self.abort,
+                                  self.jog_guard, lambda m: ev.put(("log", "WARN", m)))
+            ev.put(("log", "INFO", f"Jog {label} stopped."))
+        except Exception as e:
+            ev.put(("log", "ERR", f"Jog {label} failed: {e}"))
+        finally:
+            ev.put(("seq", "IDLE"))
+
+    # ------------------------------------------------------------ CAMERA CONTROL CALLBACKS
+    def _sync_vision_params(self, _v=None):
+        if self.obj_vision is not None:
+            self.obj_vision.min_area = float(self.min_area_var.get())
+            self.obj_vision.canny_low = int(self.canny_low_var.get())
+            self.obj_vision.canny_high = int(self.canny_high_var.get())
+            self.obj_vision.grayscale = bool(self.gray_var.get())
+
+    def _set_cam_prop(self, name, val):
+        if self.obj_vision is not None:
+            self.obj_vision.set_property(name, val)
+
+    def on_capture_snapshot(self):
+        frame = self.obj_vision.raw_frame if self.obj_vision else None
+        if frame is None:
+            return self.log("WARN", "No frame available to capture.")
+        os.makedirs(CAPTURE_DIR, exist_ok=True)
+        fname = os.path.join(CAPTURE_DIR, f"capture_{time.strftime('%Y%m%d_%H%M%S')}.png")
+        if cv2.imwrite(fname, frame):
+            self.log("ACK", f"Snapshot saved: {fname}")
+        else:
+            self.log("ERR", f"Could not write snapshot to {fname}")
+
+    def on_change_obj_resolution(self):
+        if self.obj_vision is not None:
+            self.obj_vision.set_resolution(self.res_var.get())
+            self.log("INFO", f"Object camera resolution set to {self.res_var.get()}.")
+            if self.calib_res is not None:
+                self.log("WARN", "Resolution changed: TCP alignment stays disabled until it matches the "
+                                 f"calibration resolution {self.calib_res[0]}x{self.calib_res[1]}.")
+
+    def on_reset_roi(self):
+        if self.obj_vision is not None:
+            self.obj_vision.reset_roi()
+            self.log("INFO", "ROI reset to central 80%.")
+
+    def on_scan_cameras(self):
+        self.log("INFO", "Scanning cameras (camera feeds pause briefly) ...")
+        self.root.update_idletasks()
+        busy = {self.vision.camera_idx if self.vision else -1, self.obj_vision.camera_idx if self.obj_vision else -1}
+        found = []
+        for idx in range(10):
+            if idx in busy:
+                found.append(f"{idx} (in use)")
+                continue
+            cap, _ = open_camera_backend(idx)
+            if cap is not None:
+                found.append(idx)
+                cap.release()
+        self.log("INFO", f"Available camera indices: {found if found else 'none found'}")
+
+    def on_select_target_object(self, _event=None):
+        sel = self.obj_listbox.curselection()
+        if sel and self.obj_vision is not None:
+            self.obj_vision.select(int(sel[0]))
+
+    # ------------------------------------------------------------ OBJECT CANVAS MOUSE
+    def _canvas_to_obj_px(self, x, y):
+        w, h = self.obj_vision.orig_size
+        return max(0, min(int(x * w / OBJ_W), w - 1)), max(0, min(int(y * h / OBJ_H), h - 1))
+
+    def on_obj_mouse_down(self, event):
+        if self.obj_vision is None or self.obj_vision.frame is None:
+            return
+        fx, fy = self._canvas_to_obj_px(event.x, event.y)
+
+        if self.roi_edit_mode.get():
+            x1, y1, x2, y2 = self.obj_vision.roi
+            w, _ = self.obj_vision.orig_size
+            edge = max(14, int(w * 0.02))
+            nl, nr = abs(fx - x1) <= edge, abs(fx - x2) <= edge
+            nt, nb = abs(fy - y1) <= edge, abs(fy - y2) <= edge
+            if nl and nt: mode = "tl"
+            elif nr and nt: mode = "tr"
+            elif nl and nb: mode = "bl"
+            elif nr and nb: mode = "br"
+            elif nl: mode = "left"
+            elif nr: mode = "right"
+            elif nt: mode = "top"
+            elif nb: mode = "bottom"
+            elif x1 < fx < x2 and y1 < fy < y2: mode = "move"
+            else: mode = None
+            self.drag_mode, self.dragging, self.drag_start = mode, mode is not None, (fx, fy)
+            return
+
+        if self.calib_mode.get():
+            res = tuple(self.obj_vision.orig_size)
+            if self.calib_pts and self.calib_res is not None and res != tuple(self.calib_res):
+                return self.log("ERR", f"Camera resolution {res} differs from earlier calibration points "
+                                       f"{tuple(self.calib_res)} - reset calibration or restore the resolution.")
+            s = self.status_thread.status
+            if not s["conn"]:
+                return self.log("ERR", "Cannot capture calibration point: robot not connected.")
+            try:
+                pose = self.backend.tcp_pose()
+            except Exception as e:
+                return self.log("ERR", f"Cannot read TCP pose: {e}")
+            self.obj_vision.last_click_px = (fx, fy)
+            self.calib_res = res
+            self.calib_pts.append({"px": [float(fx), float(fy)], "xy": [float(pose[0]), float(pose[1])]})
+            self.refresh_calib_ui()
+            self.log("ACK", f"Calib point #{len(self.calib_pts)}: px=({fx},{fy}) -> TCP=({pose[0]:+.4f}, {pose[1]:+.4f})")
+            return
+
+        target_u, target_v, src_label = fx, fy, f"click ({fx},{fy})"
+        for i, obj in enumerate(list(self.obj_vision.detected)):
+            bx, by, bw, bh = obj["bbox"]
+            if bx <= fx <= bx + bw and by <= fy <= by + bh:
+                target_u, target_v = obj["center"]
+                self.obj_vision.select(i)
+                src_label = f"#{i + 1} {obj['shape']} center ({target_u},{target_v})"
+                break
+        self.obj_vision.last_click_px = (target_u, target_v)
+        self.trigger_align_pixel(target_u, target_v, source=src_label)
+
+    def on_obj_mouse_drag(self, event):
+        if not self.dragging or self.drag_start is None or self.obj_vision is None:
+            return
+        fx, fy = self._canvas_to_obj_px(event.x, event.y)
+        dx, dy = fx - self.drag_start[0], fy - self.drag_start[1]
+        x1, y1, x2, y2 = self.obj_vision.roi
+        w, h = self.obj_vision.orig_size
+
+        if self.drag_mode == "move": x1, x2, y1, y2 = x1 + dx, x2 + dx, y1 + dy, y2 + dy
+        elif self.drag_mode == "tl": x1 += dx; y1 += dy
+        elif self.drag_mode == "tr": x2 += dx; y1 += dy
+        elif self.drag_mode == "bl": x1 += dx; y2 += dy
+        elif self.drag_mode == "br": x2 += dx; y2 += dy
+        elif self.drag_mode == "left": x1 += dx
+        elif self.drag_mode == "right": x2 += dx
+        elif self.drag_mode == "top": y1 += dy
+        elif self.drag_mode == "bottom": y2 += dy
+
+        min_sz = 40
+        x1, y1 = max(0, min(int(x1), w - min_sz)), max(0, min(int(y1), h - min_sz))
+        x2, y2 = max(x1 + min_sz, min(int(x2), w)), max(y1 + min_sz, min(int(y2), h))
+        if self.drag_mode == "move":
+            rw, rh = x2 - x1, y2 - y1
+            x1, y1 = max(0, min(x1, w - rw)), max(0, min(y1, h - rh))
+            x2, y2 = x1 + rw, y1 + rh
+
+        self.obj_vision.roi = [x1, y1, x2, y2]
+        self.drag_start = (fx, fy)
+
+    def on_obj_mouse_up(self, _event):
+        self.dragging = False
+        self.drag_mode = self.drag_start = None
+
+    # ------------------------------------------------------------ KEYBOARD & CAMERAS
+    def bind_keyboard(self):
+        self.root.bind("<Return>", lambda e: self.on_key_ack("Enter"))
+        self.root.bind("<y>", lambda e: self.on_key_ack("Y"))
+        self.root.bind("<Y>", lambda e: self.on_key_ack("Y"))
+        self.root.bind("<Escape>", lambda e: self.on_key_cancel("Esc"))
+        self.root.bind("<n>", lambda e: self.on_key_cancel("N"))
+        self.root.bind("<N>", lambda e: self.on_key_cancel("N"))
+
+    def on_key_ack(self, key_name):
+        if self.seq == "PENDING_ACK":
+            self.submit("ACK", f"keyboard ({key_name})")
+
+    def on_key_cancel(self, key_name):
+        if self.seq == "PENDING_ACK":
+            self.submit("CANCEL", f"keyboard ({key_name})")
+
+    def start_gesture_camera(self, cam_idx):
+        if self.vision is not None:
+            self.vision.stop_flag.set()
+            self.vision.join(timeout=2.0)
+        self.vision = VisionWorker(cam_idx, self.args.width, self.args.height, self.cmdq)
+        self._last_g_fid = -1
+        self.vision.start()
+        self.log("INFO", f"Gesture camera set to index {cam_idx}.")
+
+    def on_switch_gesture_camera(self):
+        try:
+            idx = int(self.cam_var.get().strip())
+            if idx < 0: raise ValueError
+        except ValueError:
+            return self.log("ERR", "Gesture camera index must be a non-negative integer.")
+        self.start_gesture_camera(idx)
+
+    def start_object_camera(self, cam_idx):
+        old = self.obj_vision
+        if old is not None:
+            old.stop_flag.set()
+            old.join(timeout=2.0)
+        self.obj_vision = ObjectInspectionWorker(
+            cam_idx, self.res_var.get(), self.args.tm_model, self.args.tm_labels
+        )
+        if old is not None:  # keep the user's camera settings and ROI across a camera switch
+            self.obj_vision.cam_props = dict(old.cam_props)
+        self._last_o_fid = -1
+        self._sync_vision_params()
+        self.obj_vision.start()
+        self.log("INFO", f"Object camera set to index {cam_idx}.")
+
+    def on_switch_object_camera(self):
+        try:
+            idx = int(self.obj_cam_var.get().strip())
+            if idx < 0: raise ValueError
+        except ValueError:
+            return self.log("ERR", "Object camera index must be a non-negative integer.")
+        self.start_object_camera(idx)
+        if self.calib_res is not None:
+            self.log("WARN", "Object camera changed: recalibrate unless the new camera is mounted identically.")
+
+    # ------------------------------------------------------------ CALIBRATION & ALIGNMENT
+    def load_calibration(self):
+        try:
+            with open(self.args.calib_file, encoding="utf-8") as f:
+                d = json.load(f)
+            pts = d.get("points", [])
+            mat = np.array(d["matrix"], dtype=np.float64)
+            if mat.shape != (2, 3) or not np.all(np.isfinite(mat)):
+                raise ValueError("bad matrix")
+            self.calib_pts, self.affine_mat = pts, mat
+            res = d.get("res")
+            self.calib_res = tuple(res) if res and len(res) == 2 else None
+        except Exception:
+            self.calib_pts, self.affine_mat, self.calib_res = [], None, None
+
+    def refresh_calib_ui(self):
+        for item in self.calib_tree.get_children():
+            self.calib_tree.delete(item)
+        for i, pt in enumerate(self.calib_pts, start=1):
+            self.calib_tree.insert(
+                "", "end",
+                values=(i, f"{pt['px'][0]:.1f}", f"{pt['px'][1]:.1f}", f"{pt['xy'][0]:+.4f}", f"{pt['xy'][1]:+.4f}"),
+            )
+        res_txt = f" @ {self.calib_res[0]}x{self.calib_res[1]}" if self.calib_res else ""
+        if self.affine_mat is not None:
+            self.calib_status_var.set(f"Status: CALIBRATED ({len(self.calib_pts)} points{res_txt})")
+        else:
+            self.calib_status_var.set(f"Status: NOT calibrated ({len(self.calib_pts)}/3 points captured{res_txt})")
+
+    def on_use_current_z(self):
+        s = self.status_thread.status
+        if not s["conn"]:
+            return self.log("ERR", "Robot not connected.")
+        z = s["pose"][2]
+        self.hover_z_var.set(f"{z:.3f}")
+        self.log("INFO", f"Safe Hover Z set to current TCP Z ({z:.3f} m).")
+
+    def on_align_center(self):
+        if self.obj_vision is None:
+            return
+        w, h = self.obj_vision.orig_size
+        self.obj_vision.last_click_px = (w // 2, h // 2)
+        self.trigger_align_pixel(w // 2, h // 2, source="center crosshair")
+
+    def on_solve_calibration(self):
+        if len(self.calib_pts) < 3:
+            return self.log("WARN", "Need at least 3 calibration points to compute affine transform.")
+        src = np.array([[p["px"][0], p["px"][1], 1.0] for p in self.calib_pts], dtype=np.float64)
+        dst = np.array([[p["xy"][0], p["xy"][1]] for p in self.calib_pts], dtype=np.float64)
+        if np.linalg.matrix_rank(src[:, :2] - src[:, :2].mean(axis=0), tol=1.0) < 2:
+            return self.log("ERR", "Calibration points are (nearly) in a line - capture points spread over the image.")
+        M_t, _, _, _ = np.linalg.lstsq(src, dst, rcond=None)
+        rms = float(np.sqrt(np.mean(np.sum((src @ M_t - dst) ** 2, axis=1))))
+        if rms > 0.010:
+            self.log("ERR", f"Calibration rejected: RMS error {rms * 1000:.1f} mm is too large (>10 mm). "
+                            "Re-capture the points more carefully.")
+            return
+        self.affine_mat = M_t.T
+        self.log("ACK" if rms <= 0.005 else "WARN", f"Calibration RMS error: {rms * 1000:.2f} mm.")
+        try:
+            with open(self.args.calib_file, "w", encoding="utf-8") as f:
+                json.dump({"points": self.calib_pts, "matrix": self.affine_mat.tolist(),
+                           "res": list(self.calib_res) if self.calib_res else None}, f, indent=2)
+            self.log("ACK", f"Calibration solved & saved ({len(self.calib_pts)} points).")
+        except OSError as e:
+            self.log("WARN", f"Calibration active in memory, failed to save file: {e}")
+        self.calib_mode.set(False)
+        self.refresh_calib_ui()
+
+    def on_remove_last_calib_pt(self):
+        if self.calib_pts:
+            self.calib_pts.pop()
+            if not self.calib_pts:
+                self.calib_res = None
+            self.refresh_calib_ui()
+            self.log("INFO", "Removed last calibration point (press 'Compute' again to update the transform).")
+
+    def on_reset_calibration(self):
+        self.calib_pts, self.affine_mat, self.calib_res = [], None, None
+        if os.path.exists(self.args.calib_file):
+            try: os.remove(self.args.calib_file)
+            except OSError: pass
+        self.refresh_calib_ui()
+        self.log("WARN", "Calibration reset.")
+
+    def trigger_align_pixel(self, u, v, source):
+        if self.seq != "IDLE":
+            return self.log("WARN", f"Cannot align TCP while sequence is {self.seq}.")
+        if not self.robot_ready("align TCP"):
+            return
+        try:
+            hover_z, speed = self._read_align_params()
+        except ValueError:
+            return self.log("ERR", "Invalid Safe Hover Z or Align Speed (speed must be 0.005-0.5 m/s).")
+        target = self.pixel_to_target(u, v, hover_z)
+        if target is None:
+            return
+        msg = f"Align TCP via {source} -> x={target[0]:+.3f}, y={target[1]:+.3f}, z={target[2]:+.3f}"
+        self.log("SEQ", msg)
+        self.align_log("SEQ", msg)
+        item = {"label": source, "px": (u, v), "status": "PENDING", "target": target}
+        self._start_align([item], speed, tree=False)
+
+    # ------------------------------------------------------------ LOGGING / HOME
+    def log(self, level, text):
+        line = f"{time.strftime('%H:%M:%S')} [{level:6s}] {text}"
+        self.logbox.configure(state="normal")
+        self.logbox.insert("end", line + "\n", level)
+        if int(self.logbox.index("end-1c").split(".")[0]) > 2000:   # cap widget size on long runs
+            self.logbox.delete("1.0", "500.0")
+        self.logbox.see("end")
+        self.logbox.configure(state="disabled")
+        try:
+            print(line)
+        except Exception:
+            pass
+        try:
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+    def load_home(self):
+        try:
+            with open(self.args.home_file, encoding="utf-8") as f:
+                d = json.load(f)
+            if len(d["q"]) == 6 and len(d["tcp_pose"]) == 6:
+                return d
+        except Exception:
+            pass
+        return None
+
+    def refresh_home_label(self):
+        if self.home:
+            p = self.home["tcp_pose"]
+            self.home_text.set(f"SET: x={p[0]:+.3f} y={p[1]:+.3f} z={p[2]:+.3f}   (saved {self.home.get('saved', '?')})")
+        else:
+            self.home_text.set("NOT SET - move robot to home, then click 'Set HOME from current TCP'")
+
+    def on_set_home(self):
+        s = self.status_thread.status
+        if self.seq != "IDLE": return self.log("WARN", f"Cannot set HOME while {self.seq}.")
+        if not s["conn"]: return self.log("ERR", "Cannot set HOME: robot not connected.")
+        if s["program_state"] == "PLAYING":
+            return self.log("WARN", "Cannot set HOME while program is PLAYING - pause or stop it first.")
+        try:
+            pose, q = self.backend.tcp_pose(), self.backend.joints()
+        except Exception as e:
+            return self.log("ERR", f"Cannot read robot pose: {e}")
+
+        self.home = {"tcp_pose": pose, "q": q, "saved": time.strftime("%Y-%m-%d %H:%M:%S")}
+        self.refresh_home_label()
+        try:
+            tmp = self.args.home_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.home, f, indent=2)
+            os.replace(tmp, self.args.home_file)   # atomic: never leaves a half-written HOME file
+            self.log("ACK", f"HOME stored: x={pose[0]:+.3f} y={pose[1]:+.3f} z={pose[2]:+.3f}")
+        except OSError as e:
+            self.log("WARN", f"HOME active in memory, failed to save file: {e}")
+
+    # ------------------------------------------------------------ COMMAND SEQUENCER
+    def set_step(self, idx):
+        for i, l in enumerate(self.step_lbls):
+            if idx < 0: l.configure(bg="#ecf0f1")
+            else: l.configure(bg="#2ecc71" if i < idx or (i == idx == 4) else "#f1c40f" if i == idx else "#ecf0f1")
+
+    def cancel_pending(self, reason):
+        if self.seq == "PENDING_ACK":
+            act = self.pending_action or "Action"
+            self.seq, self.pending_action = "IDLE", None
+            self.set_step(-1)
+            self.log("INFO", f"Pending {act} cancelled ({reason}).")
+
+    def abort_motion(self):
+        if self.seq in ("HOMING", "STARTING", "ALIGNING", "JOGGING"):
+            self.abort.set()
+            self.jog_release.set()
+            self.log("WARN", f"Aborting {self.seq} motion ...")
+
+    def submit(self, cmd, src):
+        bypass = cmd in BYPASS_CMDS
+        self.log("BYPASS" if bypass else "SEQ", f"{cmd} via {src}" + (" - bypasses sequence" if bypass else ""))
+        s = self.status_thread.status
+        prog = s["program_state"]
+
+        def reject(msg):
+            self.log("WARN", f"{cmd} rejected: {msg}")
+
+        try:
+            if cmd == "STOP":
+                self.abort_motion()
+                self.cancel_pending("STOP")
+                ok, reply = self.backend.stop()
+                self.log("ACK" if ok else "ERR", f"STOP -> {reply}")
+            elif cmd == "PAUSE":
+                self.abort_motion()
+                self.cancel_pending("PAUSE")
+                if prog == "PLAYING":
+                    ok, reply = self.backend.pause()
+                    self.log("ACK" if ok else "ERR", f"PAUSE -> {reply}")
+                else:
+                    self.log("INFO", f"Nothing to pause (program is {prog}).")
+            elif cmd == "CANCEL":
+                if self.seq == "PENDING_ACK": self.cancel_pending("CANCEL")
+                else: self.log("INFO", "Nothing to cancel.")
+            elif cmd == "RESUME":
+                if self.seq != "IDLE": reject(f"sequence active ({self.seq})")
+                elif not s["conn"] or s["faulted"]: reject("robot not connected or faulted")
+                elif s["mode"] != "RUNNING": reject(f"robot mode is {s['mode']} (needs RUNNING)")
+                elif prog != "PAUSED": reject(f"program is {prog} (RESUME only works when PAUSED)")
+                else:
+                    ok, reply = self.backend.play()
+                    self.log("ACK" if ok else "ERR", f"RESUME -> {reply}")
+            elif cmd == "ALIGN":
+                det = list(self.obj_vision.detected) if self.obj_vision else []
+                if not det:
+                    reject("no detected objects in ROI to align to")
+                else:
+                    idx = self.obj_vision.selected_idx if 0 <= self.obj_vision.selected_idx < len(det) else 0
+                    obj = det[idx]
+                    cx, cy = obj["center"]
+                    self.obj_vision.last_click_px = (cx, cy)
+                    self.trigger_align_pixel(cx, cy, source=f"{src} -> #{idx + 1} {obj['shape']}")
+            elif cmd in ("HOME", "START"):
+                if self.seq != "IDLE": reject(f"sequence already {self.seq}")
+                elif self.home is None: reject("no home stored - click 'Set HOME from current TCP' first")
+                elif not s["conn"] or s["faulted"]: reject("robot not connected or faulted")
+                elif s["mode"] != "RUNNING": reject(f"robot mode is {s['mode']} (needs RUNNING)")
+                elif self.require_ack.get():
+                    self.seq, self.pending_action = "PENDING_ACK", cmd
+                    self.pending_deadline = time.time() + self.args.ack_timeout
+                    self.set_step(1)
+                    desc = "restart program from HOME" if cmd == "START" else "move to HOME"
+                    self.log("WARN", f"{cmd} ({desc}) awaiting KEYBOARD ACK ({self.args.ack_timeout:.0f} s): Press Enter/Y to confirm, Esc/N to cancel.")
+                else:
+                    self.execute_home_or_start(cmd)
+            elif cmd == "ACK":
+                if self.seq != "PENDING_ACK" or not self.pending_action:
+                    reject("nothing is waiting for acknowledgement")
+                else:
+                    act = self.pending_action
+                    self.pending_action = None
+                    self.log("ACK", f"{act} acknowledged.")
+                    self.execute_home_or_start(act)
+        except Exception as e:
+            self.log("ERR", f"{cmd} failed: {e}")
+            if cmd == "ACK" and self.seq == "PENDING_ACK":
+                self.seq = "IDLE"
+
+    def execute_home_or_start(self, action):
+        self.seq = "STARTING" if action == "START" else "HOMING"
+        self.abort.clear()
+        self.set_step(2)
+        self._spawn(self.home_or_start_worker, (action == "START",))
+
+    def home_or_start_worker(self, restart_program):
+        ev, b = self.events, self.backend
+        label = "START (from HOME)" if restart_program else "HOME"
+        try:
+            self._stop_program(lambda m: ev.put(("log", "INFO", f"{m} (before {label})")))
+            if self.abort.is_set(): raise InterruptedError("aborted")
+
+            ev.put(("step", 3))
+            ev.put(("log", "INFO", "Moving to HOME (joint move) ..."))
+            done = b.move_home(self.home["q"], self.home["tcp_pose"], self.abort, lambda m: ev.put(("log", "INFO", m)))
+            if not done:
+                ev.put(("step", -1))
+                ev.put(("log", "WARN", f"{label} motion aborted."))
+                return
+
+            if restart_program:
+                time.sleep(0.5)
+                if self.abort.is_set(): raise InterruptedError("aborted before play")
+                ok, reply = b.play()
+                ev.put(("step", 4 if ok else -1))
+                ev.put(("log", "ACK" if ok else "ERR", f"HOME reached -> Program restarted: {reply}" if ok else f"START failed: {reply}"))
+            else:
+                ev.put(("step", 4))
+                ev.put(("log", "ACK", "HOME reached."))
+        except InterruptedError as e:
+            ev.put(("step", -1))
+            ev.put(("log", "WARN", f"{label} {e}."))
+        except Exception as e:
+            ev.put(("step", -1))
+            ev.put(("log", "ERR", f"{label} failed: {e}"))
+        finally:
+            ev.put(("seq", "IDLE"))
+
+    # ------------------------------------------------------------ PERIODIC GUI UPDATE
+    def tick(self):
+        """GUI loop. An exception in one cycle is logged and the loop keeps running."""
+        try:
+            self._tick_body()
+        except Exception:
+            now = time.time()
+            if now - self._last_tick_err > 5:
+                self._last_tick_err = now
+                traceback.print_exc()
+        finally:
+            if not self._closing:
+                self.root.after(35, self.tick)
+
+    def _tick_body(self):
+        while True:
+            try:
+                cmd, src = self.cmdq.get_nowait()
+            except queue.Empty:
+                break
+            self.submit(cmd, src)
+        while True:
+            try:
+                kind, *rest = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "log": self.log(rest[0], rest[1])
+            elif kind == "align_log": self.align_log(rest[0], rest[1])
+            elif kind == "refresh_seq": self.refresh_seq_tree()
+            elif kind == "step": self.set_step(rest[0])
+            elif kind == "seq": self.seq = rest[0]
+
+        now = time.time()
+        if self.seq == "PENDING_ACK" and now > self.pending_deadline:
+            self.cancel_pending("acknowledgement timed out")
+
+        s = self.status_thread.status
+        self.sv["Connection"].set("connected" if s["conn"] else f"DISCONNECTED (auto-reconnecting): {s['error']}")
+        self.sv["Connection_lbl"].configure(fg="#1e8449" if s["conn"] else "#c0392b")
+        self.sv["Robot mode"].set(s["mode"])
+        self.sv["Safety"].set(s["safety"])
+        self.sv["Safety_lbl"].configure(fg="#c0392b" if s["faulted"] else "black")
+        self.sv["Program"].set(s["program_name"])
+        self.sv["Program state"].set(s["program_state"])
+        self.sv["Program state_lbl"].configure(fg="white", bg=PROGRAM_COLORS.get(s["program_state"], "#95a5a6"))
+        seq_txt = f"{self.pending_action}_PENDING (Press Enter/Y: {max(self.pending_deadline - now, 0):.0f} s)" if self.seq == "PENDING_ACK" else self.seq
+        self.sv["Sequence"].set(seq_txt)
+        self.sv["Sequence_lbl"].configure(fg="#c0392b" if self.seq != "IDLE" else "black")
+        p = s["pose"]
+        self.sv["TCP"].set(f"x={p[0]:+.3f} y={p[1]:+.3f} z={p[2]:+.3f}  r=({p[3]:+.2f},{p[4]:+.2f},{p[5]:+.2f})")
+
+        byp_txt = "BYPASS ON" if self.bypass_prog_var.get() else "BYPASS OFF"
+        self.tm_prog_var.set(f"Current Program: {s['program_name']}  |  State: {s['program_state']}  |  {byp_txt}")
+
+        # 1. MediaPipe gesture camera
+        v = self.vision
+        if v is not None:
+            if v.error:
+                self.g_text.set(f"Gesture cam: {v.error}")
+            else:
+                g = v.gesture
+                self.g_text.set(f"Gesture: {g} -> {GESTURES[g]['cmd']}" if g in GESTURES else f"Gesture: {g or '-'}")
+                self.g_bar["value"] = v.progress * 100
+                sel = g if g in GESTURES else None
+                if sel != self.last_selected:
+                    self.last_selected = sel
+                    if sel: self.tree.selection_set(sel)
+                    else: self.tree.selection_remove(self.tree.selection())
+            fr, fid = v.frame, v.frame_id
+            if fr is not None and fid != self._last_g_fid:
+                self._last_g_fid = fid
+                rgb = cv2.cvtColor(cv2.resize(fr, (GEST_W, GEST_H), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+                self.gest_photo = ImageTk.PhotoImage(image=Image.fromarray(rgb))
+                self.gest_canvas.itemconfig(self.gest_img_id, image=self.gest_photo)
+
+        # 2. Smart Vision Inspection + Teachable Machine camera
+        ov = self.obj_vision
+        if ov is not None:
+            if ov.error:
+                self.obj_text.set(f"Object cam: {ov.error}")
+            else:
+                mode = " [EDIT ROI]" if self.roi_edit_mode.get() else " [CALIB MODE]" if self.calib_mode.get() else ""
+                tm_lbl = f"{ov.pred_class} ({ov.pred_conf * 100:.1f}%)" if ov.tm_ready else ov.model_status
+                self.obj_text.set(f"TM: {tm_lbl} | Parts: {len(ov.detected)}{mode}")
+                self.tm_status_var.set(f"Teachable Machine: {tm_lbl}")
+
+            det, counts = list(ov.detected), dict(ov.counts)
+            self.total_parts_var.set(f"Total: {sum(counts.values())}")
+            for sh, sv in self.shape_vars.items():
+                sv.set(f"{sh}: {counts.get(sh, 0)}")
+
+            summary = [
+                f"{i}. {o['shape']:13s} | Center: ({o['center'][0]:4d},{o['center'][1]:4d}) | {o['bbox'][2]}x{o['bbox'][3]} | Area: {o['area']}"
+                for i, o in enumerate(det, start=1)
+            ]
+            if summary != self.last_obj_summary:
+                self.last_obj_summary = summary
+                self.obj_listbox.delete(0, tk.END)
+                for line in summary:
+                    self.obj_listbox.insert(tk.END, line)
+                if summary:
+                    idx = ov.selected_idx if 0 <= ov.selected_idx < len(summary) else 0
+                    self.obj_listbox.selection_set(idx)
+
+            fr, fid = ov.frame, ov.frame_id
+            if fr is not None and fid != self._last_o_fid:
+                self._last_o_fid = fid
+                rgb = cv2.cvtColor(cv2.resize(fr, (OBJ_W, OBJ_H), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+                self.obj_photo = ImageTk.PhotoImage(image=Image.fromarray(rgb))
+                self.obj_canvas.itemconfig(self.obj_img_id, image=self.obj_photo)
+
+            shown = False
+            if self.show_edges_var.get() and ov.edges is not None:
+                cv2.imshow("Edge View", ov.edges)
+                self._edge_win, shown = True, True
+            elif self._edge_win:
+                self._edge_win = False
+                try: cv2.destroyWindow("Edge View")
+                except cv2.error: pass
+            if self.show_mask_var.get() and ov.mask is not None:
+                cv2.imshow("ROI Mask", ov.mask)
+                self._mask_win, shown = True, True
+            elif self._mask_win:
+                self._mask_win = False
+                try: cv2.destroyWindow("ROI Mask")
+                except cv2.error: pass
+            if shown:
+                cv2.waitKey(1)  # required, otherwise OpenCV windows never repaint
+
+    def close(self):
+        if self._closing:
+            return
+        self._closing = True
+        self.abort.set()
+        self.jog_release.set()
+        for w in (self.vision, self.obj_vision):
+            if w is not None:
+                w.stop_flag.set()
+        self.status_thread.stop_flag.set()
+        t = self.motion_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=3.0)     # let an active move/jog stop the robot cleanly
+        for w in (self.vision, self.obj_vision):
+            if w is not None:
+                w.join(timeout=2.0)
+        try: cv2.destroyAllWindows()
+        except cv2.error: pass
+        self.backend.close()
+        self.root.destroy()
+
+
+# ================================================================= ENTRY
+def main():
+    ap = argparse.ArgumentParser(description="UR3e gesture control + Smart Vision Inspection + TM Center Tracking")
+    ap.add_argument("--ip", default=ROBOT_IP)
+    ap.add_argument("--camera", type=int, default=0, help="MediaPipe gesture camera index")
+    ap.add_argument("--obj-camera", type=int, default=1, help="Object inspection camera index")
+    ap.add_argument("--width", type=int, default=640)
+    ap.add_argument("--height", type=int, default=360)
+    ap.add_argument("--obj-res", default="1280x720", help="Object camera resolution")
+    ap.add_argument("--sim", action="store_true", help="simulated robot/program (no hardware)")
+    ap.add_argument("--home-file", default=HOME_FILE)
+    ap.add_argument("--calib-file", default=CALIB_FILE)
+    ap.add_argument("--tm-model", default=TM_MODEL_FILE)
+    ap.add_argument("--tm-labels", default=TM_LABELS_FILE)
+    ap.add_argument("--ack-timeout", type=float, default=ACK_TIMEOUT)
+    ap.add_argument("--home-speed", type=float, default=HOME_SPEED, help="rad/s")
+    ap.add_argument("--home-accel", type=float, default=HOME_ACCEL, help="rad/s^2")
+    ap.add_argument("--max-reach", type=float, default=MAX_REACH, help="max TCP radius from base for vision moves (m)")
+    ap.add_argument("--z-min", type=float, default=Z_MIN, help="lowest allowed TCP z in base frame (m)")
+    ap.add_argument("--z-max", type=float, default=Z_MAX, help="highest allowed TCP z in base frame (m)")
+    ap.add_argument("--config", default=None, help="JSON config file (see config.example.json); CLI flags override it")
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", default=None)
+    cfg_path = pre.parse_known_args()[0].config
+    if cfg_path:
+        try:
+            with open(cfg_path, encoding="utf-8") as f:
+                cfg = {k.replace("-", "_"): v for k, v in json.load(f).items() if not k.startswith("_")}
+            unknown = set(cfg) - {a.dest for a in ap._actions}
+            if unknown:
+                sys.exit(f"Unknown keys in {cfg_path}: {sorted(unknown)}")
+            ap.set_defaults(**cfg)
+        except (OSError, ValueError) as e:
+            sys.exit(f"Cannot read config {cfg_path}: {e}")
+    args = ap.parse_args()
+    try:
+        backend = SimBackend() if args.sim else RealBackend(args.ip, args.home_speed, args.home_accel)
+    except Exception as e:
+        sys.exit(f"Cannot connect to the robot at {args.ip}: {e}")
+    root = tk.Tk()
+    App(root, args, backend)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
 
